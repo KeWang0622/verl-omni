@@ -14,8 +14,20 @@ the actor trains from the states those trajectories visited, and the `default`
 adapter is updated. There is no likelihood ratio, no differentiable reward, no EMA
 schedule and no KL term.
 
-> **Status:** CPU math tests + golden equivalence to the authors' code, and a GPU
-> smoke entry. See [Validation status](#validation-status).
+> **Status:** CPU math tests + golden equivalence to the authors' code, GPU smoke
+> entries, and MiniMax-H3 comparison runs that predate the per-prompt update split
+> and the zero-signal restoration the MiniMax-H3 recipe now uses. See
+> [Validation status](#validation-status).
+
+Two recipes:
+
+- Qwen-Image OCR (below), the repository's standard smoke task.
+- MiniMax-H3 text-to-audio-video,
+  [`minimax_h3/run_minimax_h3_t2va_art_lora.sh`](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionart_trainer/minimax_h3/run_minimax_h3_t2va_art_lora.sh):
+  the DiffusionNFT MiniMax-H3 recipe with only the algorithm swapped (CLAP +
+  ImageBind, README VidProM split, LoRA r64/alpha128, lr 3e-4, 10-step rollouts). H3
+  denoises video and audio on different sigma grids, so the rollout also publishes
+  `all_segment_timesteps` and the loss uses each modality's own flow time.
 
 ## Installation
 
@@ -89,7 +101,7 @@ possible.
 | `algorithm.timestep_fraction` | `1.0` | Fraction of visited ODE states trained per rollout. |
 | `algorithm.art_sample_log_dir` | `null` | Write per-sample training records (`step_<N>.jsonl`: uid, raw/standardised reward components, routed rewards, group) under this directory. |
 | `algorithm.art_split_groups_across_updates` | `true` | Each optimizer update gets `n / updates` trajectories of every prompt (reference since 2026-10-16); needs `actor.shuffle=false`. |
-| `algorithm.art_restore_zero_signal` | `false` | Scalar mode: constant-reward groups train toward `v_old`. |
+| `algorithm.art_restore_zero_signal` | `false` | Scalar mode: constant-reward groups train toward `v_old`. The MiniMax-H3 recipe sets `true`. |
 | `algorithm.art_timestep_selection` | `configured` | `high_noise` = DiffusionART-Flash: two of the first four ODE positions per rollout. |
 
 ## Validation status
@@ -99,6 +111,9 @@ possible.
   `tests/trainer/diffusion/test_diffusionart_golden_on_cpu.py` (fixture generated
   from vanzll/DiffusionART @ `8652c8a`; math matches to fp32 round-off; the
   reference's `src/visual_rl/algorithms/` code is unchanged through `b51e6ec`).
-- GPU: the GPU smoke entry (tiny Qwen-Image) passed on 8×B200 on 2026-10-15 and
-  again on 2026-11-04, before main moved to its current vLLM-Omni pin and the named
-  reward models; it has not been re-run since. No convergence claim is made here.
+- GPU: both GPU smoke entries (tiny Qwen-Image, tiny MiniMax-H3) passed on 8×B200
+  on 2026-10-15 and again on 2026-11-04, before main moved to its current vLLM-Omni
+  pin and the named reward models; they have not been re-run since.
+  The MiniMax-H3 comparison runs made during development
+  predate the per-prompt update split and the zero-signal restoration of the
+  MiniMax-H3 recipe. No convergence claim is made for any recipe here.

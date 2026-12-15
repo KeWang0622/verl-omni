@@ -78,6 +78,12 @@ _PRIMARY_MODALITY = [
         "diffusion_nft",
         "video",
     ),
+    (
+        "verl_omni.pipelines.minimax_h3_diffusion_art.vllm_omni_rollout_adapter",
+        "MiniMaxH3Pipeline",
+        "diffusion_art",
+        "video",
+    ),
 ]
 
 # (architecture, algorithm, declared audio sample rate) for joint video/audio pipelines.
@@ -91,6 +97,12 @@ _JOINT_AUDIO_SAMPLE_RATE = [
     ),
     ("verl_omni.pipelines.ltx2_flow_grpo.vllm_omni_rollout_adapter", "LTX2Pipeline", "flow_grpo", 24000),
     ("verl_omni.pipelines.ltx2_omni_nft.vllm_omni_rollout_adapter", "LTX2Pipeline", "omni_nft", 24000),
+    (
+        "verl_omni.pipelines.minimax_h3_diffusion_art.vllm_omni_rollout_adapter",
+        "MiniMaxH3Pipeline",
+        "diffusion_art",
+        32000,
+    ),
 ]
 
 
