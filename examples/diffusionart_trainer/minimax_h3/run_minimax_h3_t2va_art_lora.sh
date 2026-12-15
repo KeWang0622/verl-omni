@@ -20,7 +20,7 @@
 # so always compare same-seed clips against the base model.
 echo "WARNING: with only CLAP + ImageBind, DiffusionART darkens and freezes the video (see this script's header);" \
     "add a visual-quality reward before reading the reward as quality." >&2
-set -x
+set -xeo pipefail
 
 export WANDB_MODE=${WANDB_MODE:-offline}
 
