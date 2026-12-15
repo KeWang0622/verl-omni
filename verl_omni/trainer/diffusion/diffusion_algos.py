@@ -2506,17 +2506,31 @@ class DiffusionARTLoss(DiffusionLossFn):
     def _guidance_scale_problems(config: Any) -> list[str]:
         """Training-side guidance scales that differ from the rollout's (``v_old`` is recomputed in training)."""
         problems: list[str] = []
-        for key in ("guidance_scale", "true_cfg_scale"):
+        for key in ("guidance_scale", "true_cfg_scale", "video_cfg_scale", "audio_cfg_scale"):
             raw, effective = {}, {}
             for side in ("model", "rollout"):
                 value = OmegaConf.select(config, f"actor_rollout_ref.{side}.pipeline.{key}", default=None)
                 raw[side] = value
+                if value is None and key in ("video_cfg_scale", "audio_cfg_scale"):
+                    # An unset per-modality scale falls back to guidance_scale on both sides (ltx_guidance_scales).
+                    value = OmegaConf.select(config, f"actor_rollout_ref.{side}.pipeline.guidance_scale", default=None)
                 effective[side] = float(value) if value is not None else 1.0
             if effective["model"] != effective["rollout"]:
                 problems.append(
                     f"actor_rollout_ref.model.pipeline.{key}={raw['model']} must equal "
                     f"actor_rollout_ref.rollout.pipeline.{key}={raw['rollout']} (applied scales "
                     f"{effective['model']} vs {effective['rollout']}; v_old is recomputed by the training forward)"
+                )
+        # The training rollout may only use CFG: the training adapter recomputes v_old with CFG alone, so STG,
+        # modality and rescale guidance must stay neutral there (validation rollouts are free to use them).
+        from verl_omni.pipelines.ltx2_flow_grpo.common import LTX_NEUTRAL_GUIDANCE
+
+        for key, neutral in LTX_NEUTRAL_GUIDANCE.items():
+            value = OmegaConf.select(config, f"actor_rollout_ref.rollout.pipeline.{key}", default=None)
+            if value is not None and float(value) != neutral:
+                problems.append(
+                    f"actor_rollout_ref.rollout.pipeline.{key}={value} must be {neutral} for the training rollout "
+                    "(only CFG is reproduced when v_old is recomputed); set it in rollout.val_kwargs.pipeline instead"
                 )
         return problems
 

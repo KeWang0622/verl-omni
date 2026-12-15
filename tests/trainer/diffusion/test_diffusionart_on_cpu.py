@@ -865,6 +865,8 @@ def test_validate_trainer_config_warns_on_a_single_update_per_rollout(caplog):
         ("actor_rollout_ref.actor.ppo_epochs=2", "ppo_epochs must be 1"),
         ("actor_rollout_ref.rollout.n=1", "rollout.n must be >= 2"),
         ("actor_rollout_ref.model.pipeline.true_cfg_scale=2.0", "true_cfg_scale=2.0 must equal"),
+        ("+actor_rollout_ref.rollout.pipeline.video_modality_scale=3.0", "video_modality_scale=3.0 must be 1.0"),
+        ("+actor_rollout_ref.rollout.pipeline.audio_rescale_scale=0.7", "audio_rescale_scale=0.7 must be 0.0"),
     ],
 )
 def test_validate_trainer_config_rejects_unsupported_settings(override, match):
@@ -904,6 +906,35 @@ def test_validate_trainer_config_checks_per_rank_micro_batching(n, mini, micro, 
     else:
         with pytest.raises(ValueError, match="divisible by"):
             DiffusionARTLoss.validate_trainer_config(config)
+
+
+@pytest.mark.parametrize(
+    "extra, ok",
+    [
+        (["+actor_rollout_ref.model.pipeline.video_cfg_scale=1.0"], False),  # training 1.0, rollout guidance 3.0
+        (["+actor_rollout_ref.rollout.pipeline.audio_cfg_scale=7.0"], False),  # rollout 7.0, training guidance 3.0
+        (["+actor_rollout_ref.model.pipeline.video_cfg_scale=3.0"], True),  # equals the fallback on both sides
+    ],
+)
+def test_validate_trainer_config_compares_the_cfg_each_side_applies(extra, ok):
+    """An unset per-modality CFG falls back to guidance_scale on both sides, so a one-sided override is a mismatch."""
+    config = compose_trainer_config(ART_OVERRIDES + ["actor_rollout_ref.rollout.pipeline.guidance_scale=3.0"] + extra)
+    if ok:
+        DiffusionARTLoss.validate_trainer_config(config)
+    else:
+        with pytest.raises(ValueError, match="applied scales"):
+            DiffusionARTLoss.validate_trainer_config(config)
+
+
+def test_validate_trainer_config_allows_guidance_extras_in_validation_only():
+    config = compose_trainer_config(
+        ART_OVERRIDES
+        + [
+            "+actor_rollout_ref.rollout.val_kwargs.pipeline.video_modality_scale=3.0",
+            "+actor_rollout_ref.rollout.val_kwargs.pipeline.audio_rescale_scale=0.7",
+        ]
+    )
+    DiffusionARTLoss.validate_trainer_config(config)
 
 
 def test_loss_uses_per_segment_flow_times_when_given():
