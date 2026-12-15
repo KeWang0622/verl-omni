@@ -31,14 +31,14 @@ from .common import apply_x0_cfg, set_ltx23_timesteps
 __all__ = ["LTX23FlowGRPO"]
 
 
-def _single_int(value: torch.Tensor, name: str) -> int:
+def single_int(value: torch.Tensor, name: str) -> int:
     values = value.reshape(-1)
     if values.numel() == 0 or not torch.all(values == values[0]):
         raise ValueError(f"LTX-2.3 requires one shared {name} per micro-batch, got {values.tolist()}.")
     return int(values[0].item())
 
 
-def _joint_inputs(
+def joint_inputs(
     model_config: DiffusionModelConfig, video_latents: torch.Tensor, audio_latents: torch.Tensor, timestep: torch.Tensor
 ) -> dict[str, Any]:
     """Transformer inputs shared by the positive and CFG-negative passes over one joint video/audio state."""
@@ -59,7 +59,7 @@ def _joint_inputs(
     }
 
 
-def _with_text_context(common: dict[str, Any], video_embeds: torch.Tensor, audio_embeds: torch.Tensor) -> dict:
+def with_text_context(common: dict[str, Any], video_embeds: torch.Tensor, audio_embeds: torch.Tensor) -> dict:
     """Attach one prompt's video and audio text context.
 
     LTX connectors replace padding with learned registers. Match the native vLLM-Omni
@@ -126,13 +126,13 @@ class LTX23FlowGRPO(DiffusionI2IModelBase):
 
         current = latents[:, step]
         timestep = timesteps[:, step]
-        video_seq_len = _single_int(micro_batch["video_seq_len"], "video_seq_len")
+        video_seq_len = single_int(micro_batch["video_seq_len"], "video_seq_len")
         video_latents = current[:, :video_seq_len]
         audio_latents = current[:, video_seq_len:]
 
-        common = _joint_inputs(model_config, video_latents, audio_latents, timestep)
+        common = joint_inputs(model_config, video_latents, audio_latents, timestep)
         common["_require_image_condition"] = getattr(model_config.pipeline, "task", None) == "ti2va"
-        model_inputs = _with_text_context(common, prompt_embeds, micro_batch["audio_prompt_embeds"])
+        model_inputs = with_text_context(common, prompt_embeds, micro_batch["audio_prompt_embeds"])
 
         guidance_scale = model_config.pipeline.guidance_scale or 1.0
         if guidance_scale <= 1.0:
@@ -141,7 +141,7 @@ class LTX23FlowGRPO(DiffusionI2IModelBase):
             raise ValueError("LTX-2.3 CFG requires negative prompt embeddings and attention masks.")
         if "negative_audio_prompt_embeds" not in micro_batch:
             raise KeyError("LTX-2.3 CFG requires `negative_audio_prompt_embeds` from rollout.")
-        negative_model_inputs = _with_text_context(
+        negative_model_inputs = with_text_context(
             common, negative_prompt_embeds, micro_batch["negative_audio_prompt_embeds"]
         )
         return model_inputs, negative_model_inputs

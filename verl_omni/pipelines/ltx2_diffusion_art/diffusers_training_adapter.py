@@ -22,9 +22,9 @@ from tensordict import TensorDict
 from verl_omni.pipelines.ltx2_flow_grpo.common import apply_x0_cfg
 from verl_omni.pipelines.ltx2_flow_grpo.diffusers_training_adapter import (
     LTX23FlowGRPO,
-    _joint_inputs,
-    _single_int,
-    _with_text_context,
+    joint_inputs,
+    single_int,
+    with_text_context,
 )
 from verl_omni.pipelines.model_base import DiffusionModelBase
 from verl_omni.workers.config import DiffusionModelConfig
@@ -70,9 +70,9 @@ class LTX23DiffusionART(LTX23FlowGRPO):
                 "LTX-2.3 DiffusionART supports text-to-audio-video only (no TI2VA condition rows)."
             )
 
-        video_seq_len = _single_int(micro_batch["video_seq_len"], "video_seq_len")
-        common = _joint_inputs(model_config, latents[:, :video_seq_len], latents[:, video_seq_len:], timesteps)
-        model_inputs = _with_text_context(common, prompt_embeds, micro_batch["audio_prompt_embeds"])
+        video_seq_len = single_int(micro_batch["video_seq_len"], "video_seq_len")
+        common = joint_inputs(model_config, latents[:, :video_seq_len], latents[:, video_seq_len:], timesteps)
+        model_inputs = with_text_context(common, prompt_embeds, micro_batch["audio_prompt_embeds"])
         video_scale, audio_scale = ltx_guidance_scales(model_config.pipeline)
         if video_scale <= 1.0 and audio_scale <= 1.0:
             return model_inputs, None
@@ -80,7 +80,7 @@ class LTX23DiffusionART(LTX23FlowGRPO):
             raise ValueError(
                 "LTX-2.3 DiffusionART CFG requires negative video and audio prompt embeddings from rollout."
             )
-        negative_model_inputs = _with_text_context(
+        negative_model_inputs = with_text_context(
             common, negative_prompt_embeds, micro_batch["negative_audio_prompt_embeds"]
         )
         return model_inputs, negative_model_inputs

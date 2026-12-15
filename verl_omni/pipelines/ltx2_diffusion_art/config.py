@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 from verl_omni.pipelines.ltx2_omni_nft.config import LTXDiffusionPipelineConfig
+from verl_omni.workers.config.diffusion.rollout import DiffusionPipelineConfig
 
 __all__ = ["LTXARTPipelineConfig", "ltx_guidance_scales"]
 
@@ -34,7 +35,7 @@ class LTXARTPipelineConfig(LTXDiffusionPipelineConfig):
     audio_stg_scale: Optional[float] = None
 
 
-def ltx_guidance_scales(pipeline_config) -> tuple[float, float]:
+def ltx_guidance_scales(pipeline_config: DiffusionPipelineConfig) -> tuple[float, float]:
     """Per-modality CFG scales: modality override, else the common ``guidance_scale``; ``None``/``0`` mean 1."""
     common = getattr(pipeline_config, "guidance_scale", None)
     video = getattr(pipeline_config, "video_cfg_scale", None)
