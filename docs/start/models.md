@@ -1,6 +1,6 @@
 # Supported Models
 
-Last updated: 11/01/2026.
+Last updated: 12/15/2026.
 
 VeRL-Omni supports RL post-training for generative models across image, video,
 audio, and omni modalities. This page catalogues every model with a ready-to-run
@@ -78,12 +78,24 @@ For dataset layout, launch overrides, and sequence-parallel constraints, see
 
 | Trainer | Example script | GPU config |
 |---------|---------------|------------|
+| Flow-GRPO (LoRA, V1 sync) | `examples/flowgrpo_trainer/qwen_image_edit/run_qwen_image_edit_lora_v1.sh` | 8×GPU |
 | Flow-GRPO (LoRA) | `examples/flowgrpo_trainer/qwen_image_edit/run_qwen_image_edit_lora.sh` | 8×GPU |
 | Flow-GRPO (LoRA, V1 sync, NPU) | `examples/flowgrpo_trainer/qwen_image_edit/run_qwen_image_edit_lora_v1_npu.sh` | 16×NPU |
 
 **Reward model:** PickScore (`yuvalkirstain/PickScore_v1`) — CLIP preference
 scorer, async workers (default 4). PickScore measures instruction/image
 alignment and does not directly enforce source-image preservation.
+
+### Qwen-Image 2.1
+
+| Property | Detail |
+|----------|--------|
+| **Hugging Face ID** | [Qwen/Qwen-Image-2.1](https://huggingface.co/Qwen/Qwen-Image-2.1) |
+| **Modality** | Text → Image and Text + Image → Image |
+| **Trainer** | DiffusionNFT LoRA (V1 sync, FSDP2) |
+| **Condition images** | Zero for text-to-image or one to four ordered references for editing |
+| **Reward** | Qwen3-VL OCR judge for text rendering, PickScore for editing |
+| **Example** | [Qwen-Image 2.1 DiffusionNFT training](../examples/qwen_image_21/diffusionnft_trainer_qwen_image_21.md) |
 
 ### Stable Diffusion 3.5 Medium
 
@@ -106,9 +118,84 @@ alignment and does not directly enforce source-image preservation.
 | Diffusion-DPO (offline, v0 by design) | `examples/dpo_trainer/sd35/run_sd35_medium_offline_dpo_lora.sh` | 3×GPU |
 | [DiffusionOPD](../algo/diffusion_opd.md) (single teacher, OCR) | `examples/diffusionopd_trainer/sd35/run_sd35_medium_ocr_distill.sh` | 3×GPU (2 actor+rollout+teacher, 1 reward) |
 | [DiffusionOPD](../algo/diffusion_opd.md) (multi-teacher / MOPD) | `examples/diffusionopd_trainer/sd35/run_sd35_medium_mopd_distill.sh` | 3×GPU (2 actor+rollout+teachers, 1 reward) |
+| [CRD](../algo/crd.md) (SD3.5-Medium LoRA, V1 sync) | `examples/crd_trainer/sd35/run_sd35_medium_ocr_lora_v1.sh` | 2×GPU (1 actor/rollout, 1 reward) |
 | [DGPO](../algo/dgpo.md) (LoRA, V1 sync) | `examples/dgpo_trainer/sd35/run_sd35_medium_ocr_lora_v1.sh` | 3×GPU (2 actor+rollout, 1 reward) |
 
 **Reward model:** `Qwen/Qwen2.5-VL-3B-Instruct` (OCR VLM judge, TP=1, dedicated pool) for Flow-GRPO OCR, DGPO and DiffusionOPD. The DiNa-LRM recipe scores clean latents over HTTP instead of decoding images; see [SD3.5 FlowGRPO with a latent reward model](../examples/flowgrpo_trainer_sd35_drm.md). DiffusionOPD monitors OCR (and PickScore on the mixed-task recipe) but does not put those scores in the loss — see [Diffusion On-Policy Distillation](../algo/diffusion_opd.md).
+
+### Boogu-Image
+
+| Property | Detail |
+|----------|--------|
+| **Hugging Face ID** | `Boogu/Boogu-Image-0.1-Base` (text-to-image) and `Boogu/Boogu-Image-0.1-Edit` (image editing) |
+| **Architecture** | Double/single-stream DiT; both checkpoints share the `BooguImagePipeline` architecture, so a single adapter pair serves both |
+| **Modality** | Text → Image (Base); Text + Image → Image (Edit) |
+| **Pipeline** | Flow-matching; a run is T2I or Edit depending on whether the dataset carries condition images |
+| **Text encoder** | Qwen3-VL |
+| **Dependency** | The `boogu-image` package must be importable on trainer workers (`transformer_boogu.py` re-exports from it); rollout does not need it |
+
+The Turbo variants (`BooguImageTurboPipeline`, 4-step Decoupled-DMD) are out
+of scope until vLLM-Omni supports that pipeline class. For data prep and the
+template quirk that must not be "fixed", see
+[Examples - Boogu-Image FlowGRPO](../examples/boogu_image/flowgrpo_trainer_boogu_image.md)
+and
+[Examples - Boogu-Image DiffusionNFT](../examples/boogu_image/diffusionnft_trainer_boogu_image.md).
+
+**Supported trainers:**
+
+| Trainer | Example script | GPU config |
+|---------|---------------|------------|
+| Flow-GRPO (LoRA, OCR, V1 sync) | `examples/flowgrpo_trainer/boogu_image/run_boogu_image_ocr_lora_v1.sh` | 4×GPU |
+| Flow-GRPO (LoRA, OCR, v0) | `examples/flowgrpo_trainer/boogu_image/run_boogu_image_ocr_lora.sh` | 4×GPU |
+| DiffusionNFT (LoRA, OCR) | `examples/diffusionnft_trainer/boogu_image/run_boogu_image_ocr_lora.sh` | 4×GPU |
+| DiffusionNFT (LoRA, Edit) | `examples/diffusionnft_trainer/boogu_image/run_boogu_image_edit_lora.sh` | 4×GPU |
+| DiffusionNFT (LoRA, Pick-a-Pic, V1 sync) | `examples/diffusionnft_trainer/boogu_image/run_boogu_image_pickapic_preference_lora_v1.sh` | 4×GPU |
+
+**Reward models:** OCR-style scoring with `Qwen/Qwen3-VL-8B-Instruct` as a
+generative VLM judge; the Edit recipes use PickScore
+(`yuvalkirstain/PickScore_v1`).
+
+### FLUX.1-dev
+
+| Property | Detail |
+|----------|--------|
+| **Checkpoint** | A local FLUX.1-dev diffusers checkpoint (set `MODEL_NAME`) |
+| **Architecture** | FLUX double-stream DiT |
+| **Modality** | Text → Image (720×720 example recipe) |
+| **Pipeline** | Flow-matching with distilled guidance embedding — no negative-prompt CFG branch and no `true_cfg_scale` |
+| **Hardware** | Ascend NPU launcher (v0 trainer path, emits the v0 DeprecationWarning; no V1 FLUX recipe yet); full-parameter training |
+
+**Supported trainers:**
+
+| Trainer | Example script | GPU config |
+|---------|---------------|------------|
+| DanceGRPO (full parameters, HPSv2) | `examples/dancegrpo_trainer/flux1/run_flux1_dev_dancegrpo_fullparam.sh` | 8×NPU |
+
+**Reward model:** HPSv2 (`HPS_v2.1_compressed.pt`, local checkpoint, CPU
+reward workers). Prompts are user-supplied text files converted to parquet by
+`examples/dancegrpo_trainer/flux1/dataprocess/prepare_prompts.py`. See
+[Examples - FLUX.1-dev DanceGRPO](../examples/flux1/dancegrpo_trainer_flux1.md).
+
+### MiniMax-H3-Image
+
+| Property | Detail |
+|----------|--------|
+| **Checkpoint** | Local MiniMax-H3-Image release root with `pdd_config.json` and `pdd_fused_heads.safetensors` (`MODEL_PATH`) plus a converted Diffusers-layout transformer (`ACTOR_PATH`) via `checkpoint.py convert` |
+| **Architecture** | Audio-free MiniMax H3 DiT with per-step fused PDD output heads |
+| **Modality** | Text → Image and Text + Reference Images → Image (`MiniMaxH3ImagePipeline`, up to 12 serialized reference blocks in DiffusionNFT) |
+| **Pipeline** | 6-step CFG-distilled PDD sampler (`minimax_h3_image_diffusion_nft`) |
+| **Agent loop** | `diffusion_single_turn_agent` (the H3 prompt preparer tokenizes text once for the H3 Qwen3-VL text encoder) |
+
+See [Examples - MiniMax-H3-Image DiffusionNFT](../examples/minimax_h3_image/diffusionnft_trainer_minimax_h3_image.md) for data preparation, checkpoint conversion, and launch instructions.
+
+**Supported trainers:**
+
+| Trainer | Example script | GPU config |
+|---------|---------------|------------|
+| FlowGRPO (text-to-image LoRA, native Diffusers ≥ 0.43.0) | [H3 Image FlowGRPO recipe](../examples/minimax_h3_image/flowgrpo_trainer_minimax_h3_image.md) | Accelerator validation pending |
+| DiffusionNFT (LoRA, dense-text OCR) | `examples/diffusionnft_trainer/minimax_h3_image/run_minimax_h3_image_ocr_lora.sh` | 4×GPU (3 trainer/rollout/VLM-OCR + 1 preference scorer) |
+
+**Reward models:** Weighted sum of PickScore (`yuvalkirstain/PickScore_v1`, 0.5), `Qwen/Qwen3-VL-8B-Instruct` OCR gated by a PP-OCRv6 layout guard (0.2), and HPSv2.1 (`HPS_v2.1_compressed.pt`, 0.3).
 
 ---
 
@@ -182,11 +269,11 @@ ImageBind but does not put their scores in the loss — see
 
 | Property | Detail |
 |----------|--------|
-| **Checkpoint** | Local MiniMax-H3 repo root with `FL2VA/` (vLLM-Omni rollout) and `transformer/` (Diffusers `MiniMaxH3Transformer3DModel` for FSDP) |
+| **Checkpoint** | Local MiniMax-H3 repo root with `FL2VA/` (vLLM-Omni rollout) and `transformer/` (Diffusers `MiniMaxH3Transformer3DModel` for FSDP); the Ref2VA recipes require `Ref2VA/` and `transformer_ref/` (dual-DiT actor) instead — the launchers exit if either directory is missing |
 | **Architecture** | MiniMax H3 transformer (CFG-distilled; no negative prompts) |
-| **Modality** | Text → Video + Audio (T2VA); Text + Image → Video + Audio (FL2VA) |
+| **Modality** | Text → Video + Audio (T2VA); Text + Image → Video + Audio (FL2VA); Text + multiple reference Images → Video + Audio (Ref2VA) |
 | **Pipeline** | Online DiffusionNFT with joint video and audio rollouts |
-| **Agent loop** | `minimax_h3_diffusion_single_turn_agent` (tokenizes text once for the H3 text encoder) |
+| **Agent loop** | `diffusion_single_turn_agent` (the H3 prompt preparer tokenizes text once for the H3 text encoder) |
 
 FlowGRPO for MiniMax-H3 runs on the V1 sync trainer. For checkpoint layout,
 data prep, and Diffusers pin, see
@@ -198,10 +285,13 @@ data prep, and Diffusers pin, see
 |---------|---------------|------------|
 | Flow-GRPO (T2VA LoRA, V1 sync — default) | `examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_t2va_lora_v1.sh` | 8×GPU (TP=2) |
 | Flow-GRPO (FL2VA LoRA, V1 sync — default) | `examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_fl2va_lora_v1.sh` | 8×GPU (TP=4) |
+| Flow-GRPO (Ref2VA LoRA, V1 sync) | `examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_ref2va_lora_v1.sh` | 8×GPU (TP=2) |
+| Flow-GRPO (Ref2VA LoRA, V1 sync, NPU) | `examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_ref2va_lora_v1_npu.sh` | 16×NPU (TP=4) |
 | Flow-GRPO (T2VA LoRA, V1 sync, Cambricon MLU) | `examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_t2va_lora_v1_mlu.sh` | 8×MLU (TP=2) |
 | DiffusionNFT (T2VA LoRA) | `examples/diffusionnft_trainer/minimax_h3/run_minimax_h3_t2va_lora.sh` | 8×GPU (TP=2) |
 | DiffusionNFT (T2VA LoRA, Ascend NPU) | `examples/diffusionnft_trainer/minimax_h3/run_minimax_h3_t2va_lora_npu.sh` | 16×NPU (FSDP=8, TP=4, CPU offload) |
 | DiffusionNFT (FL2VA LoRA) | `examples/diffusionnft_trainer/minimax_h3/run_minimax_h3_fl2va_lora.sh` | 8×GPU (TP=4) |
+| DiffusionNFT (Ref2VA LoRA) | `examples/diffusionnft_trainer/minimax_h3/run_minimax_h3_ref2va_lora.sh` | 8×GPU (TP=4) |
 
 **Reward models:** CLAP and ImageBind (audio-video alignment), same pair as LTX-2.3.
 
@@ -228,6 +318,12 @@ data prep, and Diffusers pin, see
 BAGEL uses a per-stage deploy YAML that overrides top-level vLLM engine arguments
 — tune `gpu_memory_utilization` and batch sizes directly in the stage config file.
 
+**NPU is not supported yet:** on vLLM-Omni ≥ 0.24, BAGEL LoRA requires merged
+weight sync (`actor_rollout_ref.model.lora.merge=true`) — adapter sync silently
+binds zero modules on the fused MoT layout and reward stays flat — and merged
+sync is not validated on NPU. An NPU launcher exists in `examples/` but is not
+a supported recipe until that validation lands.
+
 ---
 
 ## Omni-Modality Models
@@ -243,6 +339,7 @@ BAGEL uses a per-stage deploy YAML that overrides top-level vLLM engine argument
 | **FSDP** | FSDP2 with LoRA (rank 32 for V1), param and optimizer CPU offload |
 | **Rollout** | vLLM-Omni TP=2 colocated on the same GPUs as the FSDP actor |
 | **Stage config** | Auto-generated deploy config via `+actor_rollout_ref.rollout.engine_kwargs.vllm_omni.pipeline_name="qwen3_omni_moe"` |
+| **True on-policy** | Optional bitwise-equal rollout and actor log-probs for text-only, full-parameter GSPO runs on Hopper GPUs with rollout TP=1, not the LoRA and TP=2 setup of the rows above; full scope in [True On-Policy](../algo/true_on_policy.md) |
 
 For version requirements and detailed setup instructions, see
 [Examples - Qwen3-Omni Thinker GSPO Trainer](../examples/gspo_trainer.md).
@@ -255,7 +352,7 @@ For version requirements and detailed setup instructions, see
 | GSPO (full, VeOmni 0.1.12; text/image) | `examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_veomni.sh` | 2×8 GPU (recipe default) |
 | GSPO (image) | `examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_lora_mmk12_v1.sh` | 4×H100/H200 80GB |
 | GSPO (AVQA, NPU) | `examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_avqa_v1.sh` | 16×NPU (Atlas 800T A3) |
-| Offline DPO (LoRA) | `examples/dpo_trainer/qwen3_omni/qwen3_omni/run_qwen3_omni_omni_preference_lora.sh` | 4×H800 |
+| Offline DPO (LoRA) | `examples/dpo_trainer/qwen3_omni/run_qwen3_omni_omni_preference_lora.sh` | 4×H800 |
 | [GSPO OPD (image, NPU)](../algo/omni_opd.md) | `examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_lora_mmk12_v1_opd_npu.sh` | 32×NPU (2 x Atlas 800T A3) |
 | GSPO (AudioMCQ, Megatron, separate-async) | `examples/gspo_trainer/qwen3_omni/run_qwen3_omni_megatron_audiomcq_separate_async.sh` | 32×A100 80GB (4 train + 4 rollout GPUs/node). Experimental; not reproducible from the current public pins. See the [AudioMCQ recipe](../examples/qwen3_omni/gspo_trainer_qwen3_omni.md). |
 | GSPO (AVQA image+audio, Megatron, separate-async) | `examples/gspo_trainer/qwen3_omni/run_qwen3_omni_megatron_avqa_separate_async.sh` | 8 GPUs by default (4 actor + 4 rollout); optional 6-GPU layout. Validated on H200 with development dependencies; experimental, public-pin reproducibility remains unverified. See the [AVQA recipe](../examples/qwen3_omni/gspo_trainer_qwen3_omni.md). |
@@ -293,6 +390,35 @@ See [Qwen3-TTS GRPO with an audio reward](../examples/qwen3_tts/grpo_trainer_qwe
 
 ---
 
+### MiniCPM-o 4.5
+
+| Property | Detail |
+|----------|--------|
+| **Hugging Face ID** | `openbmb/MiniCPM-o-4_5` (`trust_remote_code` required) |
+| **Architecture** | Omni-modality autoregressive Thinker |
+| **Modality** | Text + Image + Audio + Video → Text |
+| **Trainer type** | GSPO with LoRA (omni V1 trainer) and offline DPO (`algorithm.sample_source=offline`); on-policy distillation via a frozen `vllm_omni` teacher pool |
+| **Rollout** | vLLM-Omni colocated with the actor, same layout as the Qwen3-Omni Thinker recipes |
+
+Hyperparameters are copied verbatim from the proven Qwen3-Omni AVQA recipe;
+only the model-specific lines differ. See
+[Examples - MiniCPM DPO](../examples/minicpm/dpo_trainer_minicpm.md) and
+[Examples - MiniCPM-o OPD](../examples/minicpm_o/opd_trainer_minicpm_o.md).
+
+**Supported trainers:**
+
+| Trainer | Example script | GPU config |
+|---------|---------------|------------|
+| GSPO (AVQA LoRA, V1) | `examples/gspo_trainer/minicpm/run_minicpmo_4_5_thinker_gspo_lora_avqa_v1.sh` | 4×GPU |
+| GSPO (AVQA LoRA, V1, separate-async) | `examples/gspo_trainer/minicpm/run_minicpmo_4_5_thinker_gspo_lora_avqa_separate_async_v1.sh` | 4×GPU |
+| Offline DPO (LoRA, Omni-Preference) | `examples/dpo_trainer/minicpm/run_minicpm_omni_preference_lora.sh` | 4×GPU |
+| [Simplex OPD](../algo/omni_opd.md) (GSPO + teacher pool) | `examples/opd_trainer/minicpm_o/run_simplex_opd_lora.sh` | 8×GPU (4 student + 4 teacher) |
+
+**Reward models:** AVQA recipe reward; `DATASET` selects the OPD task and
+reward (`avqa`, `mmk12` rule-based, or `gsm8k` via `data_source="openai/gsm8k"`).
+
+---
+
 ## Model Architecture Summary
 
 | Model | Architecture | Text encoder |
@@ -304,8 +430,10 @@ See [Qwen3-TTS GRPO with an audio reward](../examples/qwen3_tts/grpo_trainer_qwe
 | Wan2.2-TI2V-5B | Wan DiT | T5 |
 | LTX-2.3 | LTX-2 DiT | LTX text encoder |
 | MiniMax-H3 | MiniMax H3 transformer | H3 text encoder |
+| MiniMax-H3-Image | Audio-free MiniMax H3 DiT (6-step PDD) | Qwen3-VL |
 | BAGEL | Unified MM | — |
 | Qwen3-Omni-30B | Omni MoE | Qwen3 |
+| MiniCPM-o 4.5 | Omni-modality AR (Thinker) | MiniCPM-o |
 | Qwen3-TTS-12Hz-0.6B | Talker + code2wav | Qwen3 |
 
 ---
@@ -330,6 +458,7 @@ See [Qwen3-TTS GRPO with an audio reward](../examples/qwen3_tts/grpo_trainer_qwe
 | SpeechJudge-BTRM | `RMSnow/SpeechJudge-BTRM` | Audio quality | Qwen3-TTS example | External service; CC-BY-NC-4.0 |
 | Whisper large-v3-turbo | `openai/whisper-large-v3-turbo` | Audio (ASR CER) | Qwen3-TTS Hindi GRPO | External JSON audio scorer |
 | JPEG incompressibility | Rule-based | Image stats | Any diffusion model | No model process needed |
+| SQUIM objective | torchaudio bundle (28 MB); weights CC-BY 4.0 | Audio (no-reference quality: STOI, PESQ, SI-SDR) | Qwen3-TTS GRPO via `MultiAudioRewardManager` (`solution_audio=(waveform, sample_rate)`) | In-process load; requires the `omni` extra (torchaudio); cache via `TORCH_HOME` |
 
 For end-to-end instructions on setting up each reward, see the respective
 trainer's README in `examples/`.
@@ -338,21 +467,22 @@ trainer's README in `examples/`.
 
 ## Which Trainer for Which Model?
 
-| Algorithm | Qwen-Image | Qwen-Image-Edit | SD3.5 | Wan2.2 | LTX-2.3 | MiniMax-H3 | BAGEL | Qwen3-Omni | Qwen3-TTS |
-|-----------|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
-| GRPO | — | — | — | — | — | — | — | — | GPU ✅ |
-| Flow-GRPO | NPU ✅<br>GPU ✅ | NPU ✅<br>GPU ✅ | GPU ✅ | — | NPU ✅<br>GPU ✅ | NPU ✅<br>GPU ✅<br>MLU ✅ | NPU ✅<br>GPU ✅ | — | — |
-| Flow-DPPO | GPU ✅ | — | — | — | — | — | — | — | — |
-| GRPO-Guard | NPU ✅<br>GPU ✅ | — | — | — | — | — | — | — | — |
-| Mix-GRPO | NPU ✅<br>GPU ✅ | — | — | — | — | — | — | — | — |
-| DanceGRPO | — | — | — | NPU ✅<br>GPU ✅ | — | — | — | — | — |
-| DPO | NPU ✅<br>GPU ✅ | — | GPU ✅ | — | — | — | — | GPU ✅ | — |
-| DiffusionNFT | NPU ✅<br>GPU ✅ | — | — | — | — | NPU ✅ (T2VA)<br>GPU ✅ | — | — | — |
-| OmniNFT | — | — | — | — | ✅ | — | — | — | — |
-| [DGPO](../algo/dgpo.md) | — | — | GPU ✅ | — | — | — | — | — | — |
-| [DiffusionART](../algo/diffusionart.md) | WIP | — | — | — | WIP | WIP | — | — | — |
-| [DiffusionOPD](../algo/diffusion_opd.md) (incl. MOPD) | — | — | GPU ✅ | — | NPU ✅ | — | — | — | — |
-| GSPO (incl. OPD) | — | — | — | — | — | — | — | NPU ✅<br>GPU ✅ | — |
+| Algorithm | Qwen-Image | Qwen-Image-Edit | SD3.5 | Boogu-Image | FLUX.1-dev | Wan2.2 | LTX-2.3 | MiniMax-H3 | MiniMax-H3-Image | BAGEL | Qwen3-Omni | MiniCPM-o 4.5 | Qwen3-TTS |
+|-----------|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| GRPO | — | — | — | — | — | — | — | — | — | — | — | — | GPU ✅ |
+| Flow-GRPO | NPU ✅<br>GPU ✅ | NPU ✅<br>GPU ✅ | GPU ✅ | GPU ✅ | — | — | NPU ✅<br>GPU ✅ | NPU ✅<br>GPU ✅<br>MLU ✅ | — | GPU ✅ | — | — | — |
+| Flow-DPPO | GPU ✅ | — | — | — | — | — | — | — | — | — | — | — | — |
+| GRPO-Guard | NPU ✅<br>GPU ✅ | — | — | — | — | — | — | — | — | — | — | — | — |
+| Mix-GRPO | NPU ✅<br>GPU ✅ | — | — | — | — | — | — | — | — | — | — | — | — |
+| DanceGRPO | — | — | — | — | NPU ✅ | NPU ✅<br>GPU ✅ | — | — | — | — | — | — | — |
+| DPO | NPU ✅<br>GPU ✅ | — | GPU ✅ | — | — | — | — | — | — | — | GPU ✅ | GPU ✅ | — |
+| DiffusionNFT | NPU ✅<br>GPU ✅ | — | — | GPU ✅ | — | — | — | NPU ✅ (T2VA)<br>GPU ✅ | GPU ✅ | — | — | — | — |
+| OmniNFT | — | — | — | — | — | — | ✅ | — | — | — | — | — | — |
+| [CRD](../algo/crd.md) | — | — | GPU ✅ (Medium LoRA, FSDP2) | — | — | — | — | — | — | — | — | — | — |
+| [DGPO](../algo/dgpo.md) | — | — | GPU ✅ | — | — | — | — | — | — | — | — | — | — |
+| [DiffusionART](../algo/diffusionart.md) | WIP | — | — | — | — | — | WIP | WIP | — | — | — | — | — |
+| [DiffusionOPD](../algo/diffusion_opd.md) (incl. MOPD) | — | — | GPU ✅ | — | — | — | NPU ✅ | — | — | — | — | — | — |
+| GSPO (incl. OPD) | — | — | — | — | — | — | — | — | — | — | NPU ✅<br>GPU ✅ | GPU ✅ | — |
 
 HunyuanImage-3.0 (MixGRPO / SRPO) appears on the project README as Planned or
 WIP and does not yet have a ready-to-run recipe, so it is omitted from the

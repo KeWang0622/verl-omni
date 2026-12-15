@@ -318,10 +318,15 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
             # Ranks on meta get their weights from rank 0 when FSDP wraps the module,
             # but diffusers' from_pretrained still reads every checkpoint tensor
             # under init_empty_weights. from_config reads only the config JSON.
+            model_cls = DiffusionModelBase.get_class(self.model_config)
+            loader = model_cls.diffusers_model_class(self.model_config) or AutoModel
             if init_context is init_empty_weights:
-                module = AutoModel.from_config(load_path, **load_kwargs)
+                if loader is AutoModel:
+                    module = loader.from_config(load_path, **load_kwargs)
+                else:
+                    module = loader.from_config(loader.load_config(load_path, subfolder=load_kwargs["subfolder"]))
             else:
-                module = AutoModel.from_pretrained(load_path, torch_dtype=torch_dtype, **load_kwargs)
+                module = loader.from_pretrained(load_path, torch_dtype=torch_dtype, **load_kwargs)
             try:
                 module.set_attention_backend(self.model_config.attn_backend)
             except Exception as e:
@@ -333,7 +338,6 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
 
             # Keep architecture-declared fp32 islands unless the adapter marks
             # them as incompatible with its FSDP wrapping units.
-            model_cls = DiffusionModelBase.get_class(self.model_config)
             _cast_loaded_diffusers_module(
                 module,
                 torch_dtype,
@@ -666,7 +670,7 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
         nested tensor's jagged dim-0, so restore them to dense padded tensors and
         validate the declared row counts against the validity mask.
         """
-        for key in ("condition_video_rows", "condition_audio_rows"):
+        for key in ("condition_video_rows", "condition_audio_rows", "condition_image_rows"):
             values = micro_batch.get(key, None)
             if not isinstance(values, torch.Tensor):
                 continue
@@ -1467,11 +1471,12 @@ class NFTDiffusersFSDPEngine(DiffusersFSDPEngine):
         return tuple(item.detach() for item in prediction)
 
     def _adapter_predictions(self, model_inputs, negative_model_inputs, *, reference: bool):
-        """``(old, current, reference)`` velocities at one state: the frozen ``old`` adapter (no grad), the trainable
-        ``default`` adapter (grad), and, when ``reference`` is set, the base model with adapters disabled (no grad);
-        the active adapter is ``default`` afterwards. Predictions may be tensors or per-stream tuples. Shared by the
-        NFT and ART engines."""
-        with self.use_adapter("old"), torch.no_grad():
+        """``(old, current, reference)`` velocities at one state: the model class's sampling-policy adapter
+        (``old_policy_adapter``, no grad), the trainable ``default`` adapter (grad), and, when ``reference`` is set,
+        the model class's ``forward_reference`` with adapters disabled (no grad); the active adapter is ``default``
+        afterwards. Predictions may be tensors or per-stream tuples. Shared by the NFT and ART engines."""
+        adapter_class = DiffusionModelBase.get_class(self.model_config)
+        with self.use_adapter(adapter_class.old_policy_adapter), torch.no_grad():
             old_prediction = self._detach_predictions(
                 forward(
                     module=self.module,
@@ -1493,7 +1498,7 @@ class NFTDiffusersFSDPEngine(DiffusersFSDPEngine):
             with torch.no_grad():
                 with self.disable_adapter():
                     ref_forward_prediction = self._detach_predictions(
-                        forward(
+                        adapter_class.forward_reference(
                             module=self.module,
                             model_config=self.model_config,
                             model_inputs=model_inputs,

@@ -17,12 +17,13 @@ import logging
 import math
 import os
 import time
+from collections.abc import Callable
 from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import replace
 from functools import partial
 from itertools import chain
-from typing import Optional
+from typing import Any, Optional
 
 import torch
 from codetiming import Timer
@@ -61,7 +62,7 @@ from verl.workers.utils.losses import ppo_loss
 # Register nitrobrew / nitrobrew_reverse_kl aggregate into verl's loss registry.
 import verl_omni.trainer.distillation.losses as _omni_distill_losses  # noqa: E402, F401
 from verl_omni.pipelines.utils import build_scheduler
-from verl_omni.utils.config import resolve_lora_config
+from verl_omni.utils.config import LoRASettings, resolve_lora_config
 from verl_omni.utils.mfu import (
     DiffusionFlopsCounter,
     allgather_diffusion_flops_meta,
@@ -73,7 +74,9 @@ from verl_omni.workers.config import (
     OmniModelConfig,
 )
 from verl_omni.workers.config.diffusion import DiffusionDistillationTeacherModelConfig
-from verl_omni.workers.config.omni.distillation import HIDDEN_STATE_LOSS_MODES
+from verl_omni.workers.config.omni.distillation import HIDDEN_STATE_LOSS_MODES, is_self_distillation_enabled
+from verl_omni.workers.diffusion_tq import materialize_diffusion_trajectory
+from verl_omni.workers.lora_sync import SyncExport, resolve_lora_sync_plan
 from verl_omni.workers.rollout.base import get_rollout_sequence_parallel_size
 from verl_omni.workers.rollout.vllm_rollout.zmq_utils import make_update_zmq_handle, make_update_zmq_id
 from verl_omni.workers.utils.losses import diffusion_loss, omni_loss
@@ -102,7 +105,29 @@ async def _timed_await(name: str, timings: dict, coro):
         timings[name] = time.perf_counter() - start
 
 
-def _iter_actor_lora_peft_models(engine):
+def _resolve_update_weights_mode(mode: str, rollout_config: Any) -> str:
+    """Resolve ``"auto"`` weight-update mode lazily from the configured checkpoint backend."""
+    return mode if mode != "auto" else rollout_config.checkpoint_engine.backend
+
+
+def _restore_expandable_segments_on_exit(fn):
+    """Disable expandable segments during naive weight sync and always restore on exit."""
+
+    @functools.wraps(fn)
+    async def wrapper(self, global_steps: int = None, mode: str = "auto"):
+        effective_mode = _resolve_update_weights_mode(mode, self.config.rollout)
+        if effective_mode != "naive":
+            return await fn(self, global_steps=global_steps, mode=mode)
+        set_expandable_segments(False)
+        try:
+            return await fn(self, global_steps=global_steps, mode=mode)
+        finally:
+            set_expandable_segments(True)
+
+    return wrapper
+
+
+def _iter_actor_lora_peft_models(engine, adapter_name: str = "default"):
     from verl.workers.engine.base import BaseEngine
 
     from verl_omni.workers.engine.fsdp.diffusers_impl import CompositeFSDPEngine
@@ -111,7 +136,7 @@ def _iter_actor_lora_peft_models(engine):
         module = getattr(engine, "module", None)
         peft_model = getattr(module, "_fsdp_wrapped_module", module) if module is not None else None
         if peft_model is not None and getattr(peft_model, "peft_config", None):
-            if peft_model.peft_config.get("default") is not None:
+            if peft_model.peft_config.get(adapter_name) is not None:
                 return peft_model
         return None
 
@@ -127,6 +152,18 @@ def _iter_actor_lora_peft_models(engine):
     peft_model = get_peft_model_from_engine(engine)
     if peft_model is not None:
         yield peft_model
+
+
+def _with_materialized_trajectory(func):
+    """Run the worker's trajectory materializer before actor/ref computation."""
+
+    @functools.wraps(func)
+    def wrapper(self, data: TensorDict, *args, **kwargs):
+        if self._trajectory_materializer is not None:
+            data = self._trajectory_materializer(data)
+        return func(self, data, *args, **kwargs)
+
+    return wrapper
 
 
 def _with_routing_replay_flag(enabled: bool):
@@ -381,7 +418,14 @@ class TrainingWorker(Worker, DistProfilerExtension):
             )
             mini_batch_size_per_gpu = mini_batch_size // self.engine.get_data_parallel_size()
 
-        # make iterator
+        return_model_output = tu.get(data, key="return_model_output", default=False)
+        if return_model_output and (
+            epochs != 1
+            or not 0 < batch_size_per_dp == mini_batch_size_per_gpu
+            or dataloader_kwargs.get("shuffle", False)
+            or set(dataloader_kwargs) - {"shuffle"}
+        ):
+            raise ValueError("Returning training model output requires one sequential optimizer batch.")
         dataloader = tu.make_iterator(
             data,
             mini_batch_size=mini_batch_size_per_gpu,
@@ -438,7 +482,11 @@ class TrainingWorker(Worker, DistProfilerExtension):
                             )
                     append_to_dict(metrics, output)
 
-                output = tu.get_tensordict(tensor_dict={}, non_tensor_dict={"metrics": metrics}).cpu()
+                if return_model_output:
+                    output = output_lst[0]
+                    tu.assign_non_tensor_data(output, key="metrics", val=metrics)
+                else:
+                    output = tu.get_tensordict(tensor_dict={}, non_tensor_dict={"metrics": metrics}).cpu()
             else:
                 output = None
         return output
@@ -448,6 +496,9 @@ class TrainingWorker(Worker, DistProfilerExtension):
     def train_batch(self, data: TensorDict) -> TensorDict:
         assert self.loss_fn is not None, "loss function can't be None when calling train_batch"
         assert not self.engine_config.forward_only, "Can't run `train_batch` when forward_only is in the engine config."
+        return_model_output = tu.get(data, key="return_model_output", default=False)
+        if return_model_output and not getattr(self.engine, "supports_training_model_output", False):
+            raise ValueError("This engine does not support returning detached training model output.")
         # global_token_num should be a list of number of tokens of each seq in this batch
         global_token_num = tu.get(data, key="global_token_num")
         disable_auto_offload = tu.get(data, key="disable_auto_offload", default=False)
@@ -476,8 +527,6 @@ class TrainingWorker(Worker, DistProfilerExtension):
             Timer(name="train_batch", logger=None) as timer,
         ):
             output = self.engine.train_batch(data, loss_function=self.loss_fn)
-            # containing loss, model_output and metrics
-            # for training, we only care about loss and metrics
         delta_time = timer.last
 
         update_lr_scheduler = tu.get(data, key="update_lr_scheduler", default=False)
@@ -488,8 +537,12 @@ class TrainingWorker(Worker, DistProfilerExtension):
             lr = None
 
         if self.engine.is_mp_src_rank_with_outputs():
-            # we don't need model_output in training. Maybe we change out mind later
-            output.pop("model_output")
+            model_output = output.pop("model_output")
+            if return_model_output:
+                # The engine already detached these outputs before the pipeline schedule stored them.
+                output["model_output"] = {
+                    key: model_output[key] for key in ("log_probs", "entropy") if key in model_output
+                }
             if lr is not None:
                 output["metrics"]["lr"] = lr
             final_output = self._postprocess_output(
@@ -636,6 +689,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         self.ref: TrainingWorker = None
         self.teachers: dict[str, TrainingWorker] = {}
         self.rollout: BaseRollout = None
+        self._trajectory_materializer: Callable[[TensorDict], TensorDict] | None = None
         assert self.role in ["actor", "rollout", "ref", "teacher", "actor_rollout", "actor_rollout_ref"]
         self._is_actor = self.role in ["actor", "actor_rollout", "actor_rollout_ref"]
         self._is_rollout = self.role in ["rollout", "actor_rollout", "actor_rollout_ref"]
@@ -675,6 +729,11 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         """Manual control of load/offload"""
         self.actor.to(device=device, model=model, optimizer=optimizer, grad=grad)
 
+    @staticmethod
+    def _uses_omni_distillation_loss(distillation_config: Optional[DistillationConfig]) -> bool:
+        loss_mode = distillation_config.distillation_loss.loss_mode
+        return loss_mode in HIDDEN_STATE_LOSS_MODES or is_self_distillation_enabled(distillation_config)
+
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def init_model(self):
         model_config: HFModelConfig | DiffusionModelConfig | OmniModelConfig = omega_conf_to_dataclass(
@@ -686,6 +745,11 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             "diffusion_dpo_model",
             "diffusion_nft_model",
             "diffusion_art_model",
+        )
+        self._trajectory_materializer = (
+            partial(materialize_diffusion_trajectory, fields=model_config.get("trajectory_fields"))
+            if is_diffusion
+            else None
         )
 
         # 1. build reference model
@@ -812,8 +876,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             ):
                 self.loss_fn = partial(omni_loss, config=actor_config)
             elif self.distillation_enabled:
-                loss_mode = distillation_config.distillation_loss.loss_mode
-                if loss_mode in HIDDEN_STATE_LOSS_MODES:
+                if self._uses_omni_distillation_loss(distillation_config):
                     from verl_omni.trainer.distillation.losses import omni_distillation_ppo_loss
 
                     self.loss_fn = partial(
@@ -926,13 +989,14 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         # starts False (the rollout never loaded real base weights).
         self.base_sync_done: bool = "dummy" not in self.config.rollout.load_format
         self.layered_summon = self.config.rollout.get("layered_summon", False)
-        # diffusion-only dual-adapter knob; the omni rollout config has no such field
+        # Named actor LoRA adapter exported on rollout weight sync.
         self.rollout_adapter: str = self.config.rollout.get("rollout_adapter", "default")
-        self.peft_merge: bool = resolve_lora_config(model_config).merge
+        self.lora_settings: LoRASettings = resolve_lora_config(model_config)
         self._zmq_update_seq = 0
 
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="ref"))
     @DistProfiler.annotate(color="olive", role="infer_ref_batch")
+    @_with_materialized_trajectory
     @_with_routing_replay_flag(enabled=False)
     def infer_ref_batch(self, data: TensorDict) -> TensorDict:
         output = self.ref.infer_batch(data=data)
@@ -948,6 +1012,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
     @DistProfiler.annotate(color="blue", role="infer_actor_batch")
+    @_with_materialized_trajectory
     @_with_routing_replay_flag(enabled=True)
     def infer_actor_batch(self, data: TensorDict) -> TensorDict:
         output = self.actor.infer_batch(data)
@@ -989,6 +1054,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
     @DistProfiler.annotate(color="red", role="actor_update", scheduled=True)
+    @_with_materialized_trajectory
     @_with_routing_replay_flag(enabled=True)
     def update_actor(self, data: TensorDict) -> TensorDict:
         tu.assign_non_tensor(data, enable_timestep_staging=self.config.actor.get("enable_timestep_staging", False))
@@ -1013,12 +1079,17 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         """
         if "actor" not in self.role:
             return None
+        engine = getattr(self.actor, "engine", None)
+        peft_config = _get_engine_lora_config(engine, self.rollout_adapter)
         # ``merge=True`` means LoRA deltas are merged into base weights before
         # sync, so the standalone rollout must use the full-weight path.
-        if self.peft_merge:
-            return None
-        engine = getattr(self.actor, "engine", None)
-        result = _get_engine_lora_config(engine)
+        plan = resolve_lora_sync_plan(
+            self.lora_settings,
+            adapter_name=self.rollout_adapter,
+            has_adapter=peft_config is not None,
+            base_sync_done=self.base_sync_done,
+        )
+        result = peft_config if plan.send_peft_config else None
         logger.debug("get_lora_peft_config role=%s -> %s", self.role, "LoRA" if result else "none")
         return result
 
@@ -1031,14 +1102,14 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         the separate-async diffusion trainer to verify the same source LoRA
         weights are being pushed to both the colocated and standalone rollout
         replicas. Returns ``None`` when the actor is not training a LoRA adapter
-        (e.g. ``peft_merge=True`` or no LoRA), so the caller can skip the check.
+        (e.g. ``lora_settings.merge=True`` or no LoRA), so the caller can skip the check.
         """
         if "actor" not in self.role:
             return None
-        if self.peft_merge:
+        if self.lora_settings.merge:
             return None
         engine = getattr(self.actor, "engine", None)
-        if _get_engine_lora_config(engine) is None:
+        if _get_engine_lora_config(engine, self.rollout_adapter) is None:
             return None
 
         total_sum = 0.0
@@ -1046,7 +1117,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         first_lora_a = None
         first_lora_b = None
         last_name = None
-        for peft_model in _iter_actor_lora_peft_models(engine):
+        for peft_model in _iter_actor_lora_peft_models(engine, self.rollout_adapter):
             for name, param in peft_model.named_parameters():
                 if "lora_A" in name or "lora_B" in name:
                     try:
@@ -1080,6 +1151,21 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     def ema_update_adapter(self, source: str = "default", target: str = "old", decay: float = 0.0):
         assert "actor" in self.role, "ema_update_adapter only supports actor role"
         self.actor.ema_update_adapter(source=source, target=target, decay=decay)
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def set_rollout_adapter(self, adapter_name: str = "default") -> None:
+        """Select which named actor LoRA adapter rollout weight sync exports.
+
+        Callers switching away from the default adapter must restore the previous
+        adapter name in a ``finally`` block.
+        """
+        assert "actor" in self.role, "set_rollout_adapter only supports actor role"
+        if adapter_name not in self.lora_settings.adapters:
+            raise ValueError(
+                f"Unknown rollout_adapter {adapter_name!r}; "
+                f"configured adapters are {list(self.lora_settings.adapters)}."
+            )
+        self.rollout_adapter = adapter_name
 
     def _offload_actor_and_empty_cache(self, timings: Optional[dict] = None, device_index: Optional[int] = None):
         """Offload actor params to CPU and free cached GPU memory.
@@ -1130,6 +1216,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         self.actor.save_checkpoint(local_path, hdfs_path, global_step, max_ckpt_to_keep)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
+    @_restore_expandable_segments_on_exit
     async def update_weights(self, global_steps: int = None, mode: str = "auto"):
         """Update weights from trainer to rollout.
 
@@ -1140,9 +1227,11 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         2. For async training with disaggregated trainer and rollout (any non-naive
            ``mode``), send weights only through the checkpoint engine.
 
-        LoRA handling: when model.lora.merge=True (peft_merge), LoRA is merged into
-        base weights before sync. The engine returns full HF-keyed params with
-        peft_config=None, so the rollout receives a standard weight update.
+        LoRA handling: the sync plan (``resolve_lora_sync_plan``) decides what to
+        send. With ``model.lora.merge=True`` the engine returns merged full
+        HF-keyed params with peft_config=None, so the rollout receives a standard
+        weight update; adapter mode ships base weights plus ``peft_config`` on
+        the first sync, then adapter-only deltas.
 
         Args:
             global_steps: Current global training step count, passed to rollout for
@@ -1154,7 +1243,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         """
 
         # Resolve mode: "auto" falls back to config, explicit values take precedence
-        effective_mode = mode if mode != "auto" else self.config.rollout.checkpoint_engine.backend
+        effective_mode = _resolve_update_weights_mode(mode, self.config.rollout)
 
         # 0. send_weights only for async training with disaggregated trainer and rollout
         if effective_mode != "naive":
@@ -1167,8 +1256,13 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 return metrics or {}
 
             actor_has_lora = _get_engine_lora_config(self.actor.engine, self.rollout_adapter) is not None
-
-            if actor_has_lora and not self.peft_merge:
+            plan = resolve_lora_sync_plan(
+                self.lora_settings,
+                adapter_name=self.rollout_adapter,
+                has_adapter=actor_has_lora,
+                base_sync_done=self.base_sync_done,
+            )
+            if plan.export is SyncExport.ADAPTER:
                 logger.debug(
                     "adapter-only LoRA send: backend=%s global_steps=%s adapter=%s",
                     effective_mode,
@@ -1182,7 +1276,13 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 with RLInsightLogger.trace_state("update_weights", state_lane_id=f"rank_{self.rank}"):
                     await self.checkpoint_engine.send_weights(per_tensor_param, global_steps=global_steps)
                 return
-
+            if plan.send_peft_config:
+                # The standalone rollout already holds the base weights it loaded
+                # from ``load_format``; only adapter deltas can follow here.
+                raise ValueError(
+                    f"checkpoint engine backend {effective_mode!r} cannot stage the first adapter "
+                    "sync: the rollout must load real base weights (a non-dummy rollout.load_format)."
+                )
             per_tensor_param, _ = self.actor.engine.get_per_tensor_param(adapter_name=self.rollout_adapter)
             with RLInsightLogger.trace_state("update_weights", state_lane_id=f"rank_{self.rank}"):
                 await self.checkpoint_engine.send_weights(per_tensor_param, global_steps=global_steps)
@@ -1192,13 +1292,22 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         timings: dict[str, float] = {}
         update_weights_start = time.perf_counter()
 
-        set_expandable_segments(False)
         log_gpu_memory_usage("Before resume weights", logger=logger)
 
-        # Read adapter metadata without triggering a collective parameter gather.
+        # Read adapter metadata without triggering a collective parameter gather,
+        # then resolve the one sync plan for this update.
         actor_has_lora = _get_engine_lora_config(self.actor.engine, self.rollout_adapter) is not None
-        # The first base sync still needs the standard path.
-        use_lora_fast_path = actor_has_lora and not self.peft_merge and self.base_sync_done
+        plan = resolve_lora_sync_plan(
+            self.lora_settings,
+            adapter_name=self.rollout_adapter,
+            has_adapter=actor_has_lora,
+            base_sync_done=self.base_sync_done,
+        )
+        self.rollout.sleep_level = plan.sleep_level
+        # Adapter deltas ride the direct-IPC fast path (the rollout already holds
+        # the base weights and stays at level-1 sleep); every other row is the
+        # standard bucketed sync, which also stages the first base weights.
+        use_lora_fast_path = plan.export is SyncExport.ADAPTER
         # With actor parameter offload, the actor and resumed rollout weights
         # cannot safely coexist on a capacity-bound colocated GPU.
         release_actor_before_resume = use_lora_fast_path and self.actor.engine.is_param_offload_enabled
@@ -1216,7 +1325,6 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         offload_task = None
         kv_cache_resumed = False
         if use_lora_fast_path:
-            self.rollout.sleep_level = 1
             torch_device = get_torch_device()
             device_index = torch_device.current_device() if torch_device.is_available() else None
 
@@ -1323,20 +1431,9 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 await resume_weights_task
             log_gpu_memory_usage("After resume weights", logger=logger)
 
-            # determine if we need a base weight sync (adapter path only)
-            per_tensor_param, peft_config = self.actor.engine.get_per_tensor_param(
-                layered_summon=self.layered_summon,
-                base_sync_done=True,
-                adapter_name=self.rollout_adapter,
-            )
-
-            do_lora_base_sync = False
-            if not self.peft_merge and peft_config is not None:
-                self.rollout.sleep_level = 1
-                do_lora_base_sync = not self.base_sync_done
-
-            # sync weights: For SGLang, we need base first (when needed), then adapter/merged
-            if do_lora_base_sync:
+            # First adapter sync: the base weights must land before the deltas so
+            # the rollout never holds a PEFT wrapper without weights.
+            if plan.send_peft_config:
                 per_tensor_param_base, peft_config = self.actor.engine.get_per_tensor_param(
                     layered_summon=self.layered_summon,
                     base_sync_done=False,
@@ -1345,6 +1442,13 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 await self.rollout.update_weights(
                     per_tensor_param_base, peft_config=peft_config, base_sync_done=False, global_steps=global_steps
                 )
+
+            # sync weights: For SGLang, we need base first (when needed), then adapter/merged
+            per_tensor_param, peft_config = self.actor.engine.get_per_tensor_param(
+                layered_summon=self.layered_summon,
+                base_sync_done=True,
+                adapter_name=self.rollout_adapter,
+            )
 
             with RLInsightLogger.trace_state("update_weights", state_lane_id=f"rank_{self.rank}"):
                 await self.rollout.update_weights(
@@ -1367,7 +1471,6 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         log_gpu_memory_usage("After resume kv_cache", logger=logger)
 
         self.base_sync_done = True
-        set_expandable_segments(True)
 
         timings["update_weights_total"] = time.perf_counter() - update_weights_start
         logger.debug(

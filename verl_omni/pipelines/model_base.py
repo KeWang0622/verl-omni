@@ -115,6 +115,14 @@ class DiffusionModelBase(ABC):
             noise = noise[:, step]
         return {"x0": x0, "xt": (1.0 - t) * x0 + t * noise, "t_expanded": t}
 
+    # Adapter used for the detached loss-reference prediction.
+    old_policy_adapter: str = "old"
+
+    @classmethod
+    def forward_reference(cls, module, model_config, model_inputs, negative_model_inputs):
+        """Forward for the adapter-disabled pretrained reference."""
+        return cls.forward(module, model_config, model_inputs, negative_model_inputs)
+
     @classmethod
     def validate_engine_config(cls, engine_config) -> None:
         """Validate adapter requirements before NFT engine initialization."""
@@ -159,6 +167,11 @@ class DiffusionModelBase(ABC):
         Return ``None`` to use the default ``AutoModel`` path.
         Override this for models that diffusers cannot load.
         """
+        return None
+
+    @classmethod
+    def diffusers_model_class(cls, model_config: DiffusionModelConfig):
+        """Optionally select a concrete Diffusers class for the standard FSDP loader."""
         return None
 
     @classmethod
@@ -623,6 +636,43 @@ class VllmOmniPipelineBase:
             return cls.build_ar_position_ids(attention_mask)
         return builder(attention_mask)
 
+    @classmethod
+    def resolve_diffusion_prompt_preparer(cls, architecture: str | None, algorithm: str | None) -> Callable | None:
+        """Return ``prepare_diffusion_prompt`` for ``(architecture, algorithm)``, or None.
+
+        None keeps Continuous Token prompt construction in ``diffusion_single_turn_agent``.
+        A rollout class overrides the hook as a staticmethod, the same dispatch as
+        :meth:`resolve_ar_position_ids`.
+
+        Args:
+            architecture: ``DiffusionModelConfig.architecture``.
+            algorithm: ``DiffusionModelConfig.algorithm``.
+
+        Returns:
+            The override, or None when this pair keeps the default prompt path.
+        """
+        if not architecture or not algorithm:
+            return None
+        pipeline_cls = cls.get_class(architecture, algorithm)
+        if pipeline_cls is None:
+            return None
+        try:
+            return pipeline_cls.prepare_diffusion_prompt
+        except AttributeError:
+            return None
+
+
+class VllmOmniDiffusersPipelineBase(VllmOmniPipelineBase):
+    """Registry of rollout pipelines for vLLM-Omni's diffusers backend.
+
+    The rollout uses this registry instead of :class:`VllmOmniPipelineBase` when
+    ``engine_kwargs.vllm_omni.diffusion_load_format`` is ``diffusers``. Its
+    pipelines subclass vLLM-Omni's ``DiffusersAdapterPipeline``, so the denoiser
+    is the diffusers module the trainer optimizes.
+    """
+
+    _registry: dict[tuple[str, str], type] = {}
+
 
 class OmniModelBase(ABC):
     """Abstract base class for omni model training adapters.
@@ -650,6 +700,7 @@ class OmniModelBase(ABC):
 
     _registry: dict[tuple[str, str], type["OmniModelBase"]] = {}
     auto_model_class: Any = None
+    supports_proximal_anchor_reuse: bool = False
 
     @classmethod
     def register(cls, architecture: str, stage: str = "thinker"):
@@ -755,6 +806,16 @@ class OmniModelBase(ABC):
     def register_auto_classes(cls) -> None:
         """Register optional model-package classes with Transformers auto APIs."""
         return
+
+    @classmethod
+    def register_true_on_policy_implementations(cls) -> dict[str, str]:
+        """Register the Transformers kernels used under ``true_on_policy``.
+
+        Returns:
+            The ``*_implementation`` names to build the HF config with, e.g.
+            ``{"attn_implementation": ..., "experts_implementation": ...}``.
+        """
+        raise NotImplementedError(f"{cls.__name__} does not support true_on_policy.")
 
     @classmethod
     @abstractmethod
@@ -1072,12 +1133,13 @@ class OmniRolloutPipelineBase:
         return {}
 
     @classmethod
-    def get_stage_engine_extras(cls, stage_id: int, pipeline_mode: str = "thinker_only") -> dict:
+    def get_stage_engine_extras(cls, stage_id: int, pipeline_mode: str = "thinker_only", *, model_config) -> dict:
         """Return per-stage ``engine_extras`` to inject into the deploy config.
 
         Args:
             stage_id: The pipeline stage ID.
             pipeline_mode: The mode used to build the stages.
+            model_config: The ``OmniModelConfig``.
 
         Returns:
             dict: Extra key-value pairs merged into the stage's engine args.

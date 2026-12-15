@@ -16,12 +16,15 @@ import asyncio
 import json
 import logging
 import os
+import uuid
+from collections.abc import Awaitable, Mapping, Sequence
 from dataclasses import asdict
 from typing import Any, Optional
 
 import ray
 import torch
 import vllm_omni.entrypoints.cli.serve
+from omegaconf import DictConfig, OmegaConf
 from verl.utils.profiler import build_rollout_dist_profiler
 from verl.utils.tracking import RLInsightLogger
 from verl.workers.config import RolloutConfig
@@ -36,13 +39,17 @@ from verl.workers.rollout.vllm_rollout.utils import (
 from verl.workers.rollout.vllm_rollout.vllm_async_server import vLLMHttpServer, vLLMReplica
 from vllm.entrypoints.openai.api_server import build_app
 from vllm_omni.engine.arg_utils import OmniEngineArgs, OrchestratorArgs, orchestrator_field_names
+from vllm_omni.engine.messages import CollectiveRPCRequestMessage, CollectiveRPCResultMessage
 from vllm_omni.entrypoints import AsyncOmni
 from vllm_omni.entrypoints.openai.api_server import omni_init_app_state
 from vllm_omni.lora.request import LoRARequest
+from vllm_omni.utils.tracking_parser import TrackingArgumentParser
 
+from verl_omni.utils.config import is_diffusion_step_execution_enabled
 from verl_omni.utils.net_utils import get_non_ephemeral_free_port
 from verl_omni.workers.config import DiffusionModelConfig, DiffusionRolloutConfig, OmniModelConfig
 from verl_omni.workers.rollout.base import get_rollout_sequence_parallel_size, get_rollout_world_size
+from verl_omni.workers.rollout.diffusion_llm_server import DEFAULT_REQUEST_TIMEOUT_S
 from verl_omni.workers.rollout.replica import DiffusionOutput
 from verl_omni.workers.rollout.vllm_rollout.vllm_omni_ar_strategy import ARStrategy
 from verl_omni.workers.rollout.vllm_rollout.vllm_omni_diffusion_strategy import DiffusionStrategy
@@ -50,13 +57,122 @@ from verl_omni.workers.rollout.vllm_rollout.vllm_omni_diffusion_strategy import 
 logger = logging.getLogger(__file__)
 logger.setLevel(logging.INFO)
 
+_DIFFUSION_STEP_EXECUTION_KEYS = {"step_execution", "streaming_output", "diffusion_streaming_output"}
+
+
+def _abort_ack_timeout_s() -> float:
+    """Timeout for rollout abort and scheduler RPC acknowledgements."""
+    return float(os.getenv("VERL_OMNI_ABORT_ACK_TIMEOUT_S", "120"))
+
+
+def _states_by_external_id(engine, *, excluded: set[str] | None = None) -> dict[str, list[Any]]:
+    """One external request can own several stage states; abort must unblock all of them."""
+    skipped = excluded or set()
+    grouped: dict[str, list[Any]] = {}
+    for state in engine.request_states.values():
+        external_id = state.external_request_id
+        if external_id and external_id not in skipped:
+            grouped.setdefault(external_id, []).append(state)
+    return grouped
+
+
+class _RolloutAsyncOmni(AsyncOmni):
+    """Bound scheduler RPCs without duplicating upstream pause/resume logic."""
+
+    async def collective_rpc(
+        self,
+        method: str,
+        timeout: float | None = None,
+        args: tuple[Any, ...] = (),
+        kwargs: dict[str, Any] | None = None,
+        stage_ids: list[int] | None = None,
+    ) -> list[Any]:
+        """Use bounded, nonblocking transport for scheduler control."""
+        if method not in {"pause_scheduler", "resume_scheduler"}:
+            return await super().collective_rpc(method, timeout, args, kwargs, stage_ids)
+        if timeout is None:
+            timeout = _abort_ack_timeout_s()
+        rpc_id = uuid.uuid4().hex
+        message = CollectiveRPCRequestMessage(
+            rpc_id=rpc_id, method=method, timeout=timeout, args=tuple(args), kwargs=kwargs or {}, stage_ids=stage_ids
+        )
+        # The pinned upstream RPC only times the reply, not its blocking queue submission.
+        rpc = asyncio.create_task(
+            asyncio.to_thread(
+                self.engine.rpc_client.execute,
+                ("collective", rpc_id),
+                message,
+                timeout=timeout,
+                timeout_message=f"{method} timed out after {timeout} seconds",
+                block_on_submit=False,
+            )
+        )
+        try:
+            result = await asyncio.shield(rpc)
+        except asyncio.CancelledError:
+            # Settle the bounded transport waiter before propagating cancellation.
+            await asyncio.gather(rpc, return_exceptions=True)
+            raise
+        if not isinstance(result, CollectiveRPCResultMessage):
+            raise RuntimeError(f"unexpected collective RPC result type: {type(result).__name__}")
+        return list(result.results)
+
+
 # Sentinel: ``None`` is a valid cached value (LoRA not loaded).
 # TODO: Move LoRA request cache resolution/invalidation upstream to AsyncOmni.
 _LORA_REQUEST_CACHE_MISS = object()
 
 # Lazily-computed upstream argument defaults, used to forward only explicitly
-# set engine arguments (see ``_drop_defaulted_engine_args``; tracked in vllm-omni#8503).
+# set engine arguments (see ``_drop_defaulted_engine_args``).
 _ENGINE_ARGS_DEFAULTS: dict | None = None
+
+
+def _engine_step_execution_mode(engine: Any) -> bool | None:
+    inner_engine = getattr(engine, "engine", None)
+    stage_configs = getattr(inner_engine, "stage_configs", None)
+    get_od_config = getattr(engine, "get_diffusion_od_config", None)
+    if callable(get_od_config) and (inner_engine is None or stage_configs is not None):
+        od_config = get_od_config()
+        step_execution = getattr(od_config, "step_execution", None)
+        if step_execution is True or getattr(od_config, "streaming_output", False) is True:
+            return True
+        if isinstance(step_execution, bool):
+            return False
+
+    if isinstance(stage_configs, Sequence) and not isinstance(stage_configs, str | bytes):
+        diffusion_stages = [stage for stage in stage_configs if getattr(stage, "stage_type", None) == "diffusion"]
+        diffusion_configs = [getattr(stage, "diffusion_config", None) for stage in diffusion_stages]
+        if any(
+            getattr(config, "step_execution", False) is True or getattr(config, "streaming_output", False) is True
+            for config in diffusion_configs
+        ):
+            return True
+        for stage in diffusion_stages:
+            engine_args = (getattr(stage, "yaml_engine_args", None), getattr(stage, "engine_args", None))
+            args_sources = (
+                *engine_args,
+                getattr(stage, "engine_extras", None),
+                *(args.get("engine_extras") for args in engine_args if isinstance(args, Mapping)),
+            )
+            if any(
+                value is True and isinstance(key, str) and key.replace("-", "_") in _DIFFUSION_STEP_EXECUTION_KEYS
+                for args in args_sources
+                if isinstance(args, Mapping)
+                for key, value in args.items()
+            ):
+                return True
+    return None
+
+
+async def _gather_shielded(*awaitables: Awaitable[Any]) -> list[Any]:
+    """Settle rollback work before the caller re-raises the original pause failure."""
+    pending = asyncio.gather(*awaitables, return_exceptions=True)
+    while not pending.done():
+        try:
+            await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            continue
+    return pending.result()
 
 
 def _validate_collective_rpc_reply(method: str, result: Any) -> None:
@@ -119,12 +235,79 @@ def _drop_defaulted_engine_args(engine_args: dict) -> dict:
     }
 
 
+def _normalize_rollout_logging_level() -> None:
+    """Canonicalize VLLM_LOGGING_LEVEL before diffusion workers spawn.
+
+    verl's rollout env pins ``WARN`` (verl/trainer/constants_ppo.py); vLLM's
+    LoggingConfig at this pin accepts only canonical level names, and
+    vllm-omni's diffusion workers feed the environment value straight into
+    it. Only the alias is rewritten — an explicit user level passes through.
+
+    TODO (mike): drop once verl sets ``WARNING`` directly in its rollout env
+    (its constants_ppo.py pins the ``WARN`` alias).
+    """
+    if os.environ.get("VLLM_LOGGING_LEVEL", "").upper() == "WARN":
+        os.environ["VLLM_LOGGING_LEVEL"] = "WARNING"
+
+
+# TODO (mike): drop these wrappers once vllm-omni's serve CLI accepts plain
+# argparse subparsers (it only recognizes TrackingArgumentParser, while
+# verl's launcher builds the rollout CLI with FlexibleArgumentParser).
+class _TrackingSubparsers:
+    """Create tracking parsers from a plain argparse subparsers action."""
+
+    def __init__(self, subparsers: argparse._SubParsersAction):
+        self._subparsers = subparsers
+
+    def add_parser(self, name: str, *args: Any, **kwargs: Any) -> TrackingArgumentParser:
+        # ``add_parser`` builds kwargs for its fixed parser class, so construct
+        # and register the tracking parser here instead.
+        kwargs.pop("parser_class", None)
+        kwargs.setdefault("prog", f"{self._subparsers._prog_prefix} {name}")
+        parser = TrackingArgumentParser(**kwargs)
+        self._subparsers._name_parser_map[name] = parser
+        return parser
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._subparsers, name)
+
+
+class _TrackingCliCommand:
+    """Build one vllm-omni CLI command's subparser as a tracking parser.
+
+    verl's launcher constructs the rollout CLI from a plain
+    FlexibleArgumentParser, while the pinned vllm-omni's serve subparser
+    only accepts TrackingArgumentParser (its explicit-args machinery).
+    """
+
+    def __init__(self, command):
+        self._command = command
+
+    def subparser_init(self, subparsers: argparse._SubParsersAction) -> TrackingArgumentParser:
+        return self._command.subparser_init(_TrackingSubparsers(subparsers))
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._command, name)
+
+
+class _TrackingCliModule:
+    """Present vllm-omni's CLI modules with tracking-parser subcommands."""
+
+    def __init__(self, module):
+        self._module = module
+
+    def cmd_init(self) -> list:
+        return [_TrackingCliCommand(command) for command in self._module.cmd_init()]
+
+
 class vLLMOmniHttpServer(vLLMHttpServer):
     """vLLM-Omni http server in single node, this is equivalent to launch server with command line:
     ```
     vllm serve --tensor-parallel-size=8 ...
     ```
     """
+
+    _active_generations = 0
 
     # -----------------------------------------------------------------------
     # Initialisation hooks
@@ -152,6 +335,7 @@ class vLLMOmniHttpServer(vLLMHttpServer):
 
     def _post_init(self, cuda_visible_devices: str) -> None:
         """Run strategy post-init and preserve the replica device list."""
+        _normalize_rollout_logging_level()
         if get_rollout_sequence_parallel_size(self.config) > 1:
             self.replica_world_size = get_rollout_world_size(self.config)
             profiler = self.profiler_controller
@@ -166,6 +350,7 @@ class vLLMOmniHttpServer(vLLMHttpServer):
 
             rollout_seed = getattr(self.config, "seed", 42)
             enable_full_determinism(seed=rollout_seed)
+            os.environ["VERL_FULL_DETERMINISM"] = "1"
             os.environ["VERL_SEED"] = str(rollout_seed)
             os.environ["VLLM_BATCH_INVARIANT"] = "1"
         # Set before vllm-omni narrows per-stage visible devices; stage workers
@@ -174,13 +359,16 @@ class vLLMOmniHttpServer(vLLMHttpServer):
         self._generate_strategy.post_init(cuda_visible_devices)
         self._lora_request_cache: LoRARequest | None | object = _LORA_REQUEST_CACHE_MISS
         self._lora_resolve_lock = asyncio.Lock()
+        # Mirrors the workers' set_pending stash: the bare follow-up
+        # update_weights_from_ipc routes as an adapter-delta sync.
+        self._pending_lora_delta = False
         super()._post_init(cuda_visible_devices)
 
     # -----------------------------------------------------------------------
     # launch_server hooks
     # -----------------------------------------------------------------------
 
-    def _apply_quantization(self) -> tuple[str | None, dict]:
+    def _apply_quantization(self) -> dict:
         return self._generate_strategy.apply_quantization()
 
     def _get_override_generation_config(self) -> dict:
@@ -201,7 +389,7 @@ class vLLMOmniHttpServer(vLLMHttpServer):
         return self._generate_strategy.worker_extension_cls(device_type)
 
     def _get_cli_modules(self) -> list:
-        return [vllm_omni.entrypoints.cli.serve]
+        return [_TrackingCliModule(vllm_omni.entrypoints.cli.serve)]
 
     def _get_cli_description(self) -> str:
         return "vLLM-Omni CLI"
@@ -213,16 +401,10 @@ class vLLMOmniHttpServer(vLLMHttpServer):
     # Server lifecycle
     # -----------------------------------------------------------------------
 
-    async def run_server(self, args: argparse.Namespace):
+    async def run_server(self, args: argparse.Namespace) -> None:
+        """Launch the HTTP server with the resolved rollout engine arguments."""
         engine_args = OmniEngineArgs.from_cli_args(args)
         engine_args = asdict(engine_args)
-
-        # TODO (mike): drop this patch once vllm-omni strips the serialized default
-        # fault_tolerance_config at its kwargs boundary, or vLLM defaults it to None —
-        # any dict is read as an explicit --fault-tolerance-config and auto-enabled,
-        # failing without an external load balancer.
-        if not engine_args.get("enable_fault_tolerance"):
-            engine_args.pop("fault_tolerance_config", None)
 
         # ``from_cli_args`` only retains OmniEngineArgs fields. Restore the
         # OrchestratorArgs fields forwarded by verl before creating AsyncOmni.
@@ -231,10 +413,9 @@ class vLLMOmniHttpServer(vLLMHttpServer):
             if value is not None:
                 engine_args[key] = value
 
-        # Restore raw user mapping so compilation runtime fields do not fail stage config validation.
+        # The stage-config boundary rejects asdict-expanded compilation configs,
+        # so restore the raw user mapping before dropping unowned defaults.
         _restore_raw_compilation_config(engine_args, args)
-
-        # Forward only explicitly-set engine args; stage config rejects unowned defaults.
         engine_args = _drop_defaulted_engine_args(engine_args)
         # This rollout setting is explicit even when its value matches the
         # OmniEngineArgs default, so restore it after default filtering.
@@ -273,7 +454,13 @@ class vLLMOmniHttpServer(vLLMHttpServer):
                 attn_backend,
             )
 
-        engine_client = AsyncOmni(**engine_args)
+        engine_client = _RolloutAsyncOmni(**engine_args)
+        engine_step_mode = _engine_step_execution_mode(engine_client)
+        self._step_execution_enabled = (
+            engine_step_mode
+            if engine_step_mode is not None
+            else any(engine_args.get(key) for key in _DIFFUSION_STEP_EXECUTION_KEYS)
+        )
         app = build_app(args)
         await omni_init_app_state(engine_client, app.state, args)
 
@@ -303,7 +490,12 @@ class vLLMOmniHttpServer(vLLMHttpServer):
         require_ack: bool = False,
     ):
         """Dispatch a shared RPC to the stages selected by the active strategy."""
+        rpc_kwargs = kwargs or {}
+        if method == "set_pending_lora_peft_config":
+            self._pending_lora_delta = bool(rpc_kwargs.get("peft_config"))
         stage_ids = self._generate_strategy.collective_rpc_stage_ids(method)
+        if method in {"set_pending_lora_peft_config", "update_weights_from_ipc"}:
+            stage_ids = self._resolve_lora_scoped_stages(method, stage_ids, rpc_kwargs)
         if require_ack:
             return await self._collective_rpc_with_ack(method, timeout, args, kwargs, stage_ids)
         return await self.engine.collective_rpc(
@@ -313,6 +505,32 @@ class vLLMOmniHttpServer(vLLMHttpServer):
             kwargs=kwargs,
             stage_ids=stage_ids,
         )
+
+    def _resolve_lora_scoped_stages(
+        self, method: str, stage_ids: list[int] | None, rpc_kwargs: dict[str, Any]
+    ) -> list[int] | None:
+        """Route LoRA-scoped weight-sync RPCs to ``lora_stage_ids``.
+
+        Stash installation and adapter deltas reach only the LoRA-carrying
+        stages; every other stage rejects ``remove_lora``/``add_lora`` ("LoRA
+        is not enabled"), and a stash left there would misroute its next
+        full-weight sync into the adapter path. A delta is explicit
+        (``peft_config`` and ``base_sync_done`` — the worker's own adapter-path
+        condition) or stashed (mirrored in ``_pending_lora_delta``). Everything
+        else, including no-LoRA rollouts, passes ``stage_ids`` through.
+        """
+        lora_stage_ids = self._generate_strategy.lora_stage_ids
+        if lora_stage_ids is None:
+            return stage_ids
+        if method == "set_pending_lora_peft_config":
+            return list(lora_stage_ids)
+        explicit_delta = bool(rpc_kwargs.get("peft_config")) and bool(rpc_kwargs.get("base_sync_done"))
+        if explicit_delta:
+            return list(lora_stage_ids)
+        if self._pending_lora_delta and rpc_kwargs.get("peft_config") is None:
+            self._pending_lora_delta = False
+            return list(lora_stage_ids)
+        return stage_ids
 
     async def _collective_rpc_with_ack(
         self, method: Any, timeout: float | None, args: tuple, kwargs: dict[str, Any] | None, stage_ids: Any
@@ -379,7 +597,10 @@ class vLLMOmniHttpServer(vLLMHttpServer):
         ):
             acks = await self.engine.wake_up(tags=resolved_tags)
             self._validate_acks("wake_up", acks)
-            await self.engine.resume_generation()
+            # A sync may wake both pools before installing the adapter.
+            # Explicit pauses remain held until the checkpoint owner resumes.
+            if not await self.engine.is_sleeping() and not self._submission_paused:
+                await self.engine.resume_generation()
             self._invalidate_lora_request_cache()
 
     async def set_global_steps(self, global_steps: int):
@@ -427,12 +648,34 @@ class vLLMOmniHttpServer(vLLMHttpServer):
         with RLInsightLogger.trace_state("vllm_resume_kv_cache", state_lane_id=f"replica_{self.replica_rank}"):
             acks = await self.engine.wake_up(tags=["kv_cache"])
             self._validate_acks("wake_up", acks)
-            await self.engine.resume_generation()
+            await self.resume_generation()
             self._invalidate_lora_request_cache()
 
-    async def resume_generation(self):
-        if self.node_rank == 0:
-            await self.engine.resume_generation()
+    def _is_step_execution_enabled(self) -> bool:
+        engine_step_mode = _engine_step_execution_mode(getattr(self, "engine", None))
+        if engine_step_mode is not None:
+            return engine_step_mode
+        return bool(getattr(self, "_step_execution_enabled", False)) or is_diffusion_step_execution_enabled(
+            getattr(self, "config", None)
+        )
+
+    async def pause_generation(self, mode: str = "keep", reset_prefix_cache: bool = True) -> dict[str, Any]:
+        """Preserve in-flight requests in keep mode on non-step AsyncOmni engines."""
+        if mode not in {"abort", "keep"}:
+            raise ValueError(f"Unsupported pause mode {mode!r}. Expected 'abort' or 'keep'.")
+        if self.node_rank != 0:
+            return {"paused_mode": mode, "aborted_count": 0, "request_ids": []}
+
+        engine = self.engine
+        if mode != "keep" or getattr(engine, "output_processor", None) is not None or self._is_step_execution_enabled():
+            return await self.abort_all_requests(reset_prefix_cache=reset_prefix_cache)
+
+        self._submission_paused = True
+        self._rejecting = False
+        self._resume_event.clear()
+        await engine.pause_generation(mode="keep", wait_for_inflight_requests=False, clear_cache=reset_prefix_cache)
+        logger.info("Paused generation in keep mode")
+        return {"paused_mode": "keep", "aborted_count": 0, "request_ids": []}
 
     def _validate_acks(self, method: str, acks: Any) -> None:
         """Fail closed on any non-success sleep/wake handshake."""
@@ -460,21 +703,49 @@ class vLLMOmniHttpServer(vLLMHttpServer):
         extra_prompt_ids: Optional[dict[str, list[int]]] = None,
         negative_extra_prompt_ids: Optional[dict[str, list[int]]] = None,
         priority: int = 0,
+        session_id: Optional[str] = None,
+        prompt_extra: Mapping[str, Any] | None = None,
     ) -> DiffusionOutput | TokenOutput:
-        return await self._generate_strategy.generate(
-            prompt_ids=prompt_ids,
-            sampling_params=sampling_params,
-            request_id=request_id,
-            image_data=image_data,
-            video_data=video_data,
-            audio_data=audio_data,
-            mm_processor_kwargs=mm_processor_kwargs,
-            negative_prompt_ids=negative_prompt_ids,
-            prompt_mask=prompt_mask,
-            extra_prompt_ids=extra_prompt_ids,
-            negative_extra_prompt_ids=negative_extra_prompt_ids,
-            priority=priority,
-        )
+        # session_id (cross-request server affinity in the vLLM path) has no
+        # AsyncOmni counterpart; routing stickiness is owned by the load balancer.
+        timeout_s = float(os.getenv("VERL_OMNI_ADMISSION_TIMEOUT_S", str(DEFAULT_REQUEST_TIMEOUT_S)))
+        async with asyncio.timeout(timeout_s):
+            while self._submission_paused:
+                if self._rejecting:
+                    return TokenOutput(
+                        token_ids=[], stop_reason="aborted", extra_fields={"global_steps": self.global_steps}
+                    )
+                await self._resume_event.wait()
+
+        self._active_generations += 1
+        try:
+            return await self._generate_strategy.generate(
+                prompt_ids=prompt_ids,
+                sampling_params=sampling_params,
+                request_id=request_id,
+                image_data=image_data,
+                video_data=video_data,
+                audio_data=audio_data,
+                mm_processor_kwargs=mm_processor_kwargs,
+                negative_prompt_ids=negative_prompt_ids,
+                prompt_mask=prompt_mask,
+                extra_prompt_ids=extra_prompt_ids,
+                negative_extra_prompt_ids=negative_extra_prompt_ids,
+                priority=priority,
+                **({"prompt_extra": prompt_extra} if prompt_extra is not None else {}),
+            )
+        finally:
+            self._active_generations -= 1
+
+    async def quiesce_generation(self, timeout_s: float) -> None:
+        """Close admission and wait for admitted requests to finish before validation can sleep."""
+        self._submission_paused = True
+        self._rejecting = False
+        self._resume_event.clear()
+        async with asyncio.timeout(timeout_s):
+            while self._active_generations:
+                await asyncio.sleep(0.01)
+            await self.engine.pause_generation(mode="wait", clear_cache=False)
 
     # -----------------------------------------------------------------------
     # Shared LoRA state
@@ -524,44 +795,64 @@ class vLLMOmniHttpServer(vLLMHttpServer):
     # so the parent's AsyncLLM-specific implementation must be overridden.
     # -----------------------------------------------------------------------
 
-    async def abort_all_requests(self, reset_prefix_cache: bool = True) -> dict[str, Any]:
-        """Abort all in-flight requests on the AsyncOmni engine."""
+    async def abort_all_requests(
+        self, reset_prefix_cache: bool = True, reject_request: bool = False, abort_only: bool = False
+    ) -> dict[str, Any]:
+        """Abort all in-flight requests on the AsyncOmni engine.
+
+        ``abort_only`` cancels current engine requests and keeps admission open;
+        the other flags shape the pause that otherwise follows. The inherited
+        submission gate parks or rejects new calls until explicit resume.
+        """
+        if self.node_rank != 0:
+            return {"aborted_count": 0, "request_ids": []}
         engine = self.engine
         if getattr(engine, "output_processor", None) is not None:
-            return await super().abort_all_requests(reset_prefix_cache)
-
-        # ``engine.abort`` takes EXTERNAL ids; ``request_states`` is keyed by internal.
-        in_flight: list[tuple[str, str, Any]] = []
-        seen: set[str] = set()
-        for state in engine.request_states.values():
-            if not state.external_request_id or state.external_request_id in seen:
-                continue
-            seen.add(state.external_request_id)
-            in_flight.append((state.request_id, state.external_request_id, state))
-
-        request_ids = [external_id for _, external_id, _ in in_flight]
-
-        aborted = False
-        try:
-            await asyncio.wait_for(
-                engine.abort(request_ids), timeout=float(os.getenv("VERL_OMNI_ABORT_ACK_TIMEOUT_S", "120"))
+            return await super().abort_all_requests(
+                reset_prefix_cache, reject_request=reject_request, abort_only=abort_only
             )
-            aborted = True
-            # Pause even with nothing to abort: holds admission until resume_generation.
-            await engine.pause_generation(
-                mode="abort", wait_for_inflight_requests=False, clear_cache=reset_prefix_cache
-            )
-        except Exception:
-            # If the engine abort RPC fails or times out, upstream has not
-            # delivered terminals to waiting generator coroutines. Enqueue
-            # synthetic abort outputs so active generators unblock and exit.
-            if not aborted:
-                for internal_id, _, state in in_flight:
+        if not abort_only:
+            self._submission_paused = True
+            self._rejecting = reject_request
+            self._resume_event.clear()
+
+        if not self.config.free_cache_engine and not self._is_step_execution_enabled() and not abort_only:
+            try:
+                await engine.pause_generation(mode="keep", clear_cache=reset_prefix_cache)
+            except BaseException:
+                for internal_id, state in engine.request_states.items():
                     self._enqueue_abort_output(internal_id, state)
-            raise
+                raise
+
+        # AsyncOmni aborts external IDs, while terminal outputs use internal IDs.
+        in_flight = _states_by_external_id(engine)
+
+        await self._abort_omni_requests(in_flight)
+        request_ids = list(in_flight)
+        if abort_only:
+            logger.info("Aborted %d request(s) (admission left open): %s", len(request_ids), request_ids)
+            return {"aborted_count": len(request_ids), "request_ids": request_ids}
+
+        # Hold admission even if there were no active requests to abort.
+        await engine.pause_generation(mode="abort", wait_for_inflight_requests=False, clear_cache=reset_prefix_cache)
+
+        stragglers = _states_by_external_id(engine, excluded=set(in_flight))
+        if stragglers:
+            await self._abort_omni_requests(stragglers)
+            request_ids.extend(stragglers)
 
         logger.info("Aborted %d request(s): %s", len(request_ids), request_ids)
         return {"aborted_count": len(request_ids), "request_ids": request_ids}
+
+    async def _abort_omni_requests(self, requests: dict[str, list[Any]]) -> None:
+        try:
+            await asyncio.wait_for(self.engine.abort(list(requests)), timeout=_abort_ack_timeout_s())
+        except BaseException:
+            # If the RPC fails, unblock generators waiting for terminal output.
+            for states in requests.values():
+                for state in states:
+                    self._enqueue_abort_output(state.request_id, state)
+            raise
 
     def _enqueue_abort_output(self, internal_id: str, req_state: Any) -> None:
         """Synthesize a terminal abort OutputMessage and put it into a per-request queue.
@@ -606,19 +897,13 @@ class vLLMOmniHttpServer(vLLMHttpServer):
         if getattr(engine, "output_processor", None) is not None:
             return await super().abort_request(request_id, reset_prefix_cache)
 
-        in_flight_state = None
-        for state in engine.request_states.values():
-            if state.external_request_id == request_id:
-                in_flight_state = state
-                break
+        in_flight_states = _states_by_external_id(engine).get(request_id, [])
 
         try:
-            await asyncio.wait_for(
-                engine.abort(request_id), timeout=float(os.getenv("VERL_OMNI_ABORT_ACK_TIMEOUT_S", "120"))
-            )
-        except Exception:
-            if in_flight_state is not None:
-                self._enqueue_abort_output(in_flight_state.request_id, in_flight_state)
+            await asyncio.wait_for(engine.abort(request_id), timeout=_abort_ack_timeout_s())
+        except BaseException:
+            for state in in_flight_states:
+                self._enqueue_abort_output(state.request_id, state)
             raise
 
         logger.info("Aborted request: %s", request_id)
@@ -674,6 +959,15 @@ class vLLMOmniReplica(vLLMReplica):
         is_teacher_model: bool = False,
         name_suffix: str = "",
     ):
+        if is_teacher_model and isinstance(model_config, dict | DictConfig):
+            engine_kwargs = (config.engine_kwargs or {}).get("vllm_omni") or {}
+            if engine_kwargs.get("output_mode") == "ar":
+                # Checkpoint workers construct the model config before the HTTP server does.
+                model_config = OmegaConf.merge(
+                    {"trust_remote_code": engine_kwargs.get("trust_remote_code", False)},
+                    model_config,
+                    {"_target_": "verl_omni.workers.config.OmniModelConfig"},
+                )
         super().__init__(
             replica_rank, config, model_config, gpus_per_node, is_reward_model, is_teacher_model, name_suffix
         )
@@ -692,3 +986,43 @@ class vLLMOmniReplica(vLLMReplica):
 
     def _get_server_name_prefix(self) -> str:
         return "vllm_omni_"
+
+    async def pause_generation(self, mode: str = "keep", reset_prefix_cache: bool = True) -> None:
+        """Pause generation in keep mode across all server actors in the replica."""
+        if mode != "keep":
+            raise ValueError(
+                f"vLLMOmniReplica.pause_generation only supports mode='keep', got {mode!r}; "
+                "use abort_all_requests() instead."
+            )
+        servers = tuple(self.servers)
+        if not servers:
+            return
+
+        async def _pause_server(server: Any) -> Any:
+            return await server.pause_generation.remote(mode=mode, reset_prefix_cache=reset_prefix_cache)
+
+        tasks = [asyncio.create_task(_pause_server(server)) for server in servers]
+        pending_pauses = asyncio.gather(*tasks, return_exceptions=True)
+        try:
+            results = await asyncio.shield(pending_pauses)
+        except asyncio.CancelledError:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await _gather_shielded(pending_pauses)
+            await self._resume_servers_after_failed_keep_pause(servers)
+            raise
+
+        failures = [result for result in results if isinstance(result, BaseException)]
+        if failures:
+            await self._resume_servers_after_failed_keep_pause(servers)
+            raise failures[0]
+
+    async def _resume_servers_after_failed_keep_pause(self, servers: tuple[Any, ...]) -> None:
+        async def _resume_server(server: Any) -> Any:
+            return await server.resume_generation.remote()
+
+        resume_results = await _gather_shielded(*(_resume_server(server) for server in servers))
+        for idx, result in enumerate(resume_results):
+            if isinstance(result, BaseException):
+                logger.warning("Failed to resume server %d after keep-pause failure: %r", idx, result)

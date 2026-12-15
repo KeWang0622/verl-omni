@@ -21,6 +21,7 @@ from types import SimpleNamespace
 import pytest
 from verl.workers.rollout.replica import RolloutMode
 
+from verl_omni.utils.config import LoRASettings
 from verl_omni.utils.rl_insight import enable_rl_insight
 from verl_omni.workers import engine_workers
 from verl_omni.workers.rollout.vllm_rollout import vllm_omni_async_server, vllm_omni_strategy_base
@@ -135,7 +136,7 @@ def test_run_server_forwards_log_stats_to_async_omni(monkeypatch, disable_log_st
     monkeypatch.setattr(vllm_omni_async_server.OmniEngineArgs, "from_cli_args", lambda args: EngineArgs())
     monkeypatch.setattr(vllm_omni_async_server, "orchestrator_field_names", lambda: set())
     monkeypatch.setattr(vllm_omni_async_server, "get_non_ephemeral_free_port", lambda *args, **kwargs: 12345)
-    monkeypatch.setattr(vllm_omni_async_server, "AsyncOmni", capture_engine_args)
+    monkeypatch.setattr(vllm_omni_async_server, "_RolloutAsyncOmni", capture_engine_args)
     server = object.__new__(vllm_omni_async_server.vLLMOmniHttpServer)
     server.config = SimpleNamespace(
         disable_log_stats=disable_log_stats,
@@ -168,10 +169,14 @@ def test_lifecycle_trace_uses_replica_lane(monkeypatch, method_name, state_prefi
     async def clear_cache():
         pass
 
+    async def is_sleeping():
+        return False
+
     engine = SimpleNamespace(
         sleep=succeed,
         wake_up=succeed,
         resume_generation=succeed,
+        is_sleeping=is_sleeping,
         renderer=SimpleNamespace(clear_mm_cache_async=clear_cache),
     )
     server = object.__new__(vllm_omni_async_server.vLLMOmniHttpServer)
@@ -181,6 +186,10 @@ def test_lifecycle_trace_uses_replica_lane(monkeypatch, method_name, state_prefi
     server.rollout_mode = RolloutMode.HYBRID
     server.config = SimpleNamespace(free_cache_engine=True)
     server._lora_request_cache = None
+    server._submission_paused = False
+    server._rejecting = False
+    server._resume_event = asyncio.Event()
+    server._resume_event.set()
     monkeypatch.setattr(
         vllm_omni_async_server.RLInsightLogger,
         "trace_state",
@@ -217,13 +226,16 @@ def test_weight_sync_trace_uses_actor_rank(monkeypatch):
     worker = object.__new__(engine_workers.ActorRolloutRefWorker)
     worker._rank = 5
     worker.rollout_adapter = "default"
+    worker.lora_settings = LoRASettings(
+        rank=0, alpha=0, adapter_path=None, merge=False, adapters=("default",), enabled=False
+    )
+    worker.base_sync_done = True
     worker.config = SimpleNamespace(
         rollout=SimpleNamespace(
             checkpoint_engine=SimpleNamespace(backend="remote"),
         )
     )
     worker.actor = SimpleNamespace(engine=Engine())
-    worker.peft_merge = False
     worker.checkpoint_engine = SimpleNamespace(send_weights=send_weights)
 
     asyncio.run(worker.update_weights(mode="remote"))

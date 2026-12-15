@@ -25,7 +25,7 @@ from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.lora.request import LoRARequest
 from vllm_omni.outputs import OmniRequestOutput
 
-from verl_omni.pipelines.model_base import VllmOmniPipelineBase
+from verl_omni.pipelines.model_base import VllmOmniDiffusersPipelineBase, VllmOmniPipelineBase
 from verl_omni.pipelines.rollout_media import (
     ARTIFACT_PREFIX,
     ARTIFACT_SPECS,
@@ -39,7 +39,7 @@ from verl_omni.pipelines.rollout_media import (
     select_artifact,
 )
 from verl_omni.pipelines.rollout_request import OmniRolloutRequest, _alias_values_match
-from verl_omni.utils.config import coerce_expert_parallel_size
+from verl_omni.utils.config import coerce_expert_parallel_size, resolve_lora_config
 from verl_omni.workers.config import DiffusionModelConfig, DiffusionRolloutConfig
 from verl_omni.workers.rollout.replica import DiffusionOutput
 from verl_omni.workers.rollout.vllm_rollout.vllm_omni_strategy_base import OmniStrategyBase
@@ -54,25 +54,19 @@ _NPU_WORKER_EXTENSION = "verl_omni.workers.rollout.vllm_rollout.npu_utils.vLLMOm
 def _diffusion_ingress_allowed_fields() -> frozenset[str]:
     """Mirror vllm-omni's diffusion ingress allowlist.
 
-    TODO (vllm-omni): Clean up OmniEngineArgs boundary; tracked in
-    https://github.com/vllm-project/vllm-omni/issues/8503.
+    The ingress validator rejects every field without an owner, and LLM-only
+    OmniEngineArgs fields have none on diffusion stages — this mirror is what
+    strips them. TODO (mike): drop the hand-copy once upstream exposes the
+    diffusion ingress allowlist as a public getter.
     """
     from dataclasses import fields
     from typing import Any, cast
 
     import vllm_omni.config.omni_config as omni_config_mod
+    from vllm.entrypoints.common.cli_args import FrontendArgs
     from vllm_omni.config import VllmOmniOrchestratorConfig
     from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.engine.arg_utils import orchestrator_field_names
-
-    try:
-        from vllm.entrypoints.launchers.cli_args import FrontendArgs
-    except ModuleNotFoundError as error:
-        if error.name not in {"vllm.entrypoints.launchers", "vllm.entrypoints.launchers.cli_args"}:
-            raise
-        # The Ascend NPU smoke image can expose frontend args at the
-        # pre-launchers path even though the GPU v0.30 wheel uses launchers.
-        from vllm.entrypoints.openai.cli_args import FrontendArgs
 
     frontend_fields = {f.name for f in fields(FrontendArgs)}
 
@@ -228,6 +222,8 @@ class DiffusionStrategy(OmniStrategyBase):
 
     rollout_config_cls = DiffusionRolloutConfig
     model_config_cls = DiffusionModelConfig
+    # Set by prepare_engine_args from engine_kwargs.vllm_omni.diffusion_load_format.
+    _pipeline_registry: type[VllmOmniPipelineBase] = VllmOmniPipelineBase
 
     def init_model_config(self, model_config: Any) -> DiffusionModelConfig:
         """Honor ``_target_`` like the trainer-side readers, so ``model.pipeline`` may name a subclass.
@@ -362,15 +358,17 @@ class DiffusionStrategy(OmniStrategyBase):
 
         import_external_libs(self.server.config.external_lib)
 
-        pipeline_path = VllmOmniPipelineBase.get_pipeline_path(
+        self._pipeline_registry = registry = self._select_pipeline_registry()
+        pipeline_path = registry.get_pipeline_path(
             architecture=self.server.model_config.architecture,
             algorithm=self.server.model_config.algorithm,
         )
+        self._validate_diffusers_backend(registry, pipeline_path)
         # TODO (mike): read custom_pipeline from engine_args.
         if pipeline_path is not None:
             engine_args["custom_pipeline_args"] = {"pipeline_class": pipeline_path}
 
-            pipeline_cls = VllmOmniPipelineBase.get_class(
+            pipeline_cls = registry.get_class(
                 architecture=self.server.model_config.architecture,
                 algorithm=self.server.model_config.algorithm,
             )
@@ -390,14 +388,47 @@ class DiffusionStrategy(OmniStrategyBase):
         engine_args["enable_prompt_embed_cache"] = self.server.config.enable_prompt_embed_cache
         engine_args["prompt_embed_cache_size"] = self.server.config.prompt_embed_cache_size
 
-        # Strip LLM-only fields from OmniEngineArgs before passing to diffusion ingress.
-        # Tracked upstream in https://github.com/vllm-project/vllm-omni/issues/8503.
+        # Strip LLM-only fields before diffusion ingress: the validator rejects
+        # every field without an owner, and LLM-only fields have none there.
         allowed = _diffusion_ingress_allowed_fields()
         dropped = sorted(key for key in engine_args if key not in allowed)
         for key in dropped:
             del engine_args[key]
         if dropped:
             logger.info("Dropping LLM-only engine args rejected by diffusion ingress: %s", dropped)
+
+    def _select_pipeline_registry(self) -> type[VllmOmniPipelineBase]:
+        """Return the rollout pipeline registry for the configured vLLM-Omni load format."""
+        omni_kwargs = self.server.config.engine_kwargs.get("vllm_omni", {}) or {}
+        load_format = {key.replace("-", "_"): value for key, value in omni_kwargs.items()}.get("diffusion_load_format")
+        return VllmOmniDiffusersPipelineBase if load_format == "diffusers" else VllmOmniPipelineBase
+
+    def _validate_diffusers_backend(self, registry: type[VllmOmniPipelineBase], pipeline_path: Optional[str]) -> None:
+        """Refuse a diffusers-backend rollout that would serve no trajectories or drop LoRA syncs.
+
+        Does nothing for the native pipeline registry.
+
+        Raises:
+            NotImplementedError: If no diffusers-backend pipeline is registered for the model.
+            ValueError: If LoRA adapters would be synced unmerged.
+        """
+        if registry is not VllmOmniDiffusersPipelineBase:
+            return
+        model_config = self.server.model_config
+        if pipeline_path is None:
+            raise NotImplementedError(
+                "No rollout pipeline for vLLM-Omni's diffusers backend is registered for "
+                f"({model_config.architecture!r}, {model_config.algorithm!r}). Registered: "
+                f"{sorted(VllmOmniDiffusersPipelineBase._registry)}. Remove "
+                "engine_kwargs.vllm_omni.diffusion_load_format to use the native pipeline."
+            )
+        lora = resolve_lora_config(model_config)
+        if lora.enabled and not lora.merge:
+            # vLLM-Omni's LoRA manager only wraps its own linear layers, not diffusers' nn.Linear.
+            raise ValueError(
+                "vLLM-Omni's diffusers backend takes LoRA only as merged weights. "
+                "Set actor_rollout_ref.model.lora.merge=True."
+            )
 
     def preprocess_input(
         self,
@@ -429,6 +460,12 @@ class DiffusionStrategy(OmniStrategyBase):
                 sampling_kwargs[key] = value
             else:
                 extra_args[key] = value
+        if getattr(self.server.config, "full_determinism", False) and sampling_kwargs.get("seed") is None:
+            if extra_args.get("seed") is not None:
+                sampling_kwargs["seed"] = extra_args.pop("seed")
+            else:
+                extra_args.pop("seed", None)
+                sampling_kwargs["seed"] = getattr(self.server.config, "seed", 42)
         requested = requested_artifact_names(extra_args.get("requested_outputs"), context="diffusion request")
         if requested:
             io_spec = self._diffusion_io_spec()
@@ -464,7 +501,7 @@ class DiffusionStrategy(OmniStrategyBase):
         model_config = self.server.model_config
         if model_config is None:
             return None
-        pipeline_cls = VllmOmniPipelineBase.get_class(
+        pipeline_cls = self._pipeline_registry.get_class(
             architecture=model_config.architecture,
             algorithm=model_config.algorithm,
         )

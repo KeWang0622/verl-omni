@@ -1,10 +1,13 @@
 # DiffusionNFT Trainer
 
-Last updated: 10/15/2026
+Last updated: 12/07/2026
 
 This example shows how to post-train `Qwen-Image` with DiffusionNFT on an OCR-style image generation task using `vllm-omni` rollout and a visual generative reward model (`Qwen3-VL-8B-Instruct` in this example).
 
 DiffusionNFT is a direct-preference / forward-process algorithm. Unlike PPO-style FlowGRPO training, this example trains from final clean latents and uses an `old` LoRA adapter as the rollout policy while updating the `default` adapter.
+
+The [Qwen-Image 2.1 recipe](../../docs/examples/qwen_image_21/diffusionnft_trainer_qwen_image_21.md)
+covers data preparation and LoRA training for text-to-image OCR and reference-guided image editing.
 
 MiniMax H3 DiffusionNFT recipes support text-to-audio-video (T2VA), first-frame
 image-to-audio-video (FL2VA), and multimodal reference-to-audio-video (Ref2VA):
@@ -16,6 +19,12 @@ image-to-audio-video (FL2VA), and multimodal reference-to-audio-video (Ref2VA):
 They use the dedicated token-ID-native H3 AgentLoop; see the
 [MiniMax H3 recipe README](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionnft_trainer/minimax_h3/README.md) for model staging, data
 preparation, and launch instructions.
+
+MiniMax-H3-Image (6-step PDD text-to-image and edit) has a dense-text OCR LoRA recipe:
+[`minimax_h3_image/run_minimax_h3_image_ocr_lora.sh`](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionnft_trainer/minimax_h3_image/run_minimax_h3_image_ocr_lora.sh).
+See the
+[MiniMax H3 image recipe README](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionnft_trainer/minimax_h3_image/README.md)
+for checkpoint conversion, dense-text data preparation, and the PickScore + guarded-OCR + HPSv2.1 reward setup.
 
 Boogu-Image-0.1-Base has a DiffusionNFT recipe as well:
 [`boogu_image/run_boogu_image_ocr_lora.sh`](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionnft_trainer/boogu_image/run_boogu_image_ocr_lora.sh),
@@ -71,7 +80,7 @@ This produces:
 Override `WORKSPACE` when launching if your data is elsewhere:
 
 ```bash
-WORKSPACE=/path/to/workspace bash examples/diffusionnft_trainer/qwen_image/run_qwen_image_ocr_lora.sh
+WORKSPACE=/path/to/workspace bash examples/diffusionnft_trainer/qwen_image/run_qwen_image_ocr_lora_v1.sh
 ```
 
 ## Prepare the models
@@ -84,17 +93,8 @@ WORKSPACE=/path/to/workspace bash examples/diffusionnft_trainer/qwen_image/run_q
 
 ### NVIDIA GPU
 
-Launch the example from the repository root:
-
-```bash
-bash examples/diffusionnft_trainer/qwen_image/run_qwen_image_ocr_lora.sh
-```
-
-### NVIDIA GPU: V1 sync
-
-The V1 counterpart uses TransferQueue and ReplayBuffer with the synchronous
-trainer. Launch it from the repository root with the same prepared data and
-model dependencies:
+Launch the example from the repository root. The default is the V1 script
+(TransferQueue and ReplayBuffer, synchronous trainer):
 
 ```bash
 bash examples/diffusionnft_trainer/qwen_image/run_qwen_image_ocr_lora_v1.sh
@@ -115,9 +115,15 @@ check without launching training:
 bash examples/diffusionnft_trainer/qwen_image/run_qwen_image_ocr_lora_v1.sh --cfg job --resolve
 ```
 
-Keep the V0 entrypoint for matched comparisons. The performance table below
-reports the existing V0 measurements; it does not establish V1 convergence or
-throughput. A tiny-checkpoint smoke also does not reproduce the full OCR setup.
+The legacy v0 script is **deprecated**. Keep it for matched comparisons with
+the Qwen-Image OCR v0 rows in the performance table below. Those measurements
+do not establish V1 convergence or throughput. The Boogu Pick-a-Pic row
+launches `main_diffusion_v1` and is a separate measurement, not V1 convergence
+evidence. A tiny-checkpoint smoke also does not reproduce the full OCR setup.
+
+```bash
+bash examples/diffusionnft_trainer/qwen_image/run_qwen_image_ocr_lora.sh
+```
 
 ### NPU
 
@@ -133,13 +139,13 @@ This script uses a 16-NPU global distribution strategy with:
 - `reward.reward_model.rollout.tensor_model_parallel_size=4`
 - `trainer.n_gpus_per_node=16`
 
-The script accepts normal Hydra overrides after the command:
+The deprecated v0 script accepts normal Hydra overrides after the command:
 
 ```bash
 bash examples/diffusionnft_trainer/qwen_image/run_qwen_image_ocr_lora.sh trainer.total_training_steps=100
 ```
 
-The script runs `python3 -m verl_omni.trainer.main_diffusion` with DiffusionNFT-specific settings:
+The deprecated v0 script runs `python3 -m verl_omni.trainer.main_diffusion` with DiffusionNFT-specific settings:
 
 - `actor_rollout_ref.model.algorithm=diffusion_nft`
 - `algorithm.trainer_type=direct_preference`

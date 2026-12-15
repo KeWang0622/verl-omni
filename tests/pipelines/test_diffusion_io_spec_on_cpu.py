@@ -42,6 +42,12 @@ _PRIMARY_MODALITY = [
         "diffusion_nft",
         "image",
     ),
+    (
+        "verl_omni.pipelines.qwen_image_21_diffusion_nft.vllm_omni_rollout_adapter",
+        "QwenImage21Pipeline",
+        "diffusion_nft",
+        "image",
+    ),
     ("verl_omni.pipelines.qwen_image_dpo.vllm_omni_rollout_adapter", "QwenImagePipeline", "dpo", "image"),
     (
         "verl_omni.pipelines.qwen_image_diffusion_art.vllm_omni_rollout_adapter",

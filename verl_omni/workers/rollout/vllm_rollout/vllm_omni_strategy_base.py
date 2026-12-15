@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Optional
 
 import torch
@@ -72,6 +73,10 @@ class OmniStrategyBase(ABC):
     rollout_config_cls: type
     #: Model-config dataclass the mode expects. Subclasses must set this.
     model_config_cls: type
+    #: Stages carrying a vLLM LoRA manager; the server routes adapter-delta
+    #: weight syncs there. ``None`` (default) when the rollout has no LoRA —
+    #: diffusion LoRA rides the diffusion LoRA manager and never sets this.
+    lora_stage_ids: list[int] | None = None
 
     def __init__(self, server: vLLMOmniHttpServer) -> None:
         self.server = server
@@ -119,13 +124,13 @@ class OmniStrategyBase(ABC):
         """
         return None
 
-    def apply_quantization(self) -> tuple[str | None, dict[str, Any]]:
-        """Return the ``(quantization, extra_kwargs)`` pair for the engine.
+    def apply_quantization(self) -> dict[str, Any]:
+        """Return the ``hf_overrides`` mapping for the engine.
 
-        Default returns ``(None, {})`` (no quantization). Override for modes
+        Default returns ``{}`` (no quantization). Override for modes
         that reuse the base vLLM quantization path.
         """
-        return None, {}
+        return {}
 
     def override_generation_config(self) -> dict[str, Any]:
         """Return generation-config overrides merged into the engine defaults.
@@ -189,6 +194,7 @@ class OmniStrategyBase(ABC):
         extra_prompt_ids: Optional[dict[str, list[int]]] = None,
         negative_extra_prompt_ids: Optional[dict[str, list[int]]] = None,
         priority: int = 0,
+        prompt_extra: Mapping[str, Any] | None = None,
     ) -> DiffusionOutput | TokenOutput:
         """Shared generation template used by both modes.
 
@@ -211,6 +217,7 @@ class OmniStrategyBase(ABC):
             image_data=image_data,
             video_data=video_data,
             audio_data=audio_data,
+            prompt_extra=prompt_extra,
         )
         lora_request = await self.server._resolve_lora_request()
         prompt, params = self.preprocess_input(request, sampling_params, lora_request)

@@ -32,7 +32,7 @@ from verl.utils.dataset.rl_dataset import get_dataset_class
 from verl.utils.profiler import simple_timer
 from verl.workers.rollout.llm_server import LLMServerClient
 
-from verl_omni.agent_loop.utils import maybe_per_rollout_seeds
+from verl_omni.agent_loop.utils import maybe_validation_seeds, per_rollout_seeds_or_entropy
 from verl_omni.workers.config import DiffusionModelConfig, DiffusionRolloutConfig
 
 
@@ -84,7 +84,7 @@ def _pad_prompt_extra_field(key: str, value: torch.Tensor, target_length: int) -
                 "Configure max_prompt_embed_length for the final embedding sequence, not only one text encoder."
             )
         return F.pad(value, (0, 0, 0, target_length - current_length), value=0)
-    if key in {"prompt_embeds_mask", "negative_prompt_embeds_mask", "prompt_token_tags"}:
+    if key in {"prompt_embeds_mask", "negative_prompt_embeds_mask", "prompt_token_tags", "negative_prompt_token_tags"}:
         current_length = int(value.shape[0])
         if current_length > target_length:
             raise ValueError(
@@ -223,14 +223,25 @@ class DiffusionAgentLoopWorker:
             sampling_params.update(_config_to_sampling_dict(config.val_kwargs.algo))
             sampling_params["seed"] = config.val_kwargs.seed
             sampling_params["logprobs"] = False
+            repeat_indices = batch.non_tensor_batch.get("_val_repeat_idx")
+            if repeat_indices is not None:
+                repeat_indices = np.asarray(repeat_indices, dtype=np.int64).reshape(-1)
+            per_rollout_seeds = maybe_validation_seeds(
+                config.val_kwargs.seed,
+                len(batch),
+                repeat_indices,
+                val_n=config.val_kwargs.n,
+            )
         else:
             sampling_params["global_steps"] = batch.meta_info["global_steps"]
             # Prefer trainer-assigned global indices so chunked workers derive the
             # same per-row seed regardless of local batch position / pack order.
+            # Unseeded training rows fall back to per-row entropy seeds so that
+            # engine-side default seeding cannot collide across replicas.
             global_indices = batch.non_tensor_batch.get("_rollout_seed_global_idx")
             if global_indices is not None:
                 global_indices = np.asarray(global_indices, dtype=np.int64).reshape(-1)
-            per_rollout_seeds = maybe_per_rollout_seeds(batch.meta_info, len(batch), global_indices)
+            per_rollout_seeds = per_rollout_seeds_or_entropy(batch.meta_info, len(batch), global_indices)
 
         if "agent_name" not in batch.non_tensor_batch:
             default_agent_loop = config.agent.default_agent_loop
@@ -274,6 +285,8 @@ class DiffusionAgentLoopWorker:
             data_config=DictConfigWrap(self.config.data),
             hf_model_type=self.hf_model_type,
             extra_tokenizer_map=self.model_config.extra_tokenizer_map,
+            model_architecture=self.model_config.architecture,
+            model_algorithm=self.model_config.algorithm,
         )
         output: DiffusionAgentLoopOutput = await agent_loop.run(sampling_params, **kwargs)
         return await self._agent_loop_postprocess(output, validate=validate, **kwargs)
@@ -371,7 +384,7 @@ class DiffusionAgentLoopWorker:
         input_non_tensor_batch: dict | None = None,
     ) -> DataProto:
         """Process the padded outputs from _run_agent_loop and combine them into a batch."""
-        for key in ("condition_video_rows", "condition_audio_rows"):
+        for key in ("condition_video_rows", "condition_audio_rows", "condition_image_rows"):
             values = [item.extra_fields.get(key) for item in inputs]
             present = [value for value in values if isinstance(value, torch.Tensor)]
             if not present:

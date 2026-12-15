@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -47,6 +48,10 @@ class DiffusionLossConfig(BaseConfig):
     dpo_beta: float = 2000.0
     kl_mask_threshold: float = 1e-5
     add_kl_coefficient: bool = True
+    # Scale of the CRD implicit reward (beta_old in the paper).
+    crd_beta: float = 1.0
+    # Minimum reward-adaptive coefficient for the pretrained-reference penalty.
+    crd_kl_min: float = 0.0
     dgpo_beta: float = 100.0
     dgpo_clip_range: float = 0.01
     awm_clip_range: float = 1e-4
@@ -74,6 +79,7 @@ class DiffusionLossConfig(BaseConfig):
             "diffusion_nft",
             "omni_nft",
             "dgpo",
+            "crd",
             "awm",
             "diffusion_art",
             "dpo",
@@ -93,6 +99,11 @@ class DiffusionLossConfig(BaseConfig):
             raise ValueError(f"adaptive_weight_min must be positive, got {self.adaptive_weight_min}.")
         if self.kl_mask_threshold <= 0:
             raise ValueError(f"kl_mask_threshold must be positive, got {self.kl_mask_threshold}.")
+        if self.loss_mode == "crd":
+            if not math.isfinite(self.crd_beta) or self.crd_beta <= 0:
+                raise ValueError("crd_beta must be finite and positive.")
+            if not 0 <= self.crd_kl_min <= self.ref_kl_coef or not math.isfinite(self.ref_kl_coef):
+                raise ValueError("CRD requires finite 0 <= crd_kl_min <= ref_kl_coef.")
         if self.dgpo_beta <= 0:
             raise ValueError(f"dgpo_beta must be positive, got {self.dgpo_beta}.")
         if self.dgpo_clip_range < 0:
@@ -154,7 +165,8 @@ class VeOmniDiffusionEngineConfig(EngineConfig):
     moe_implementation: str = "eager"
     cross_entropy_loss_implementation: str = "eager"
     rms_norm_implementation: str = "eager"
-    swiglu_mlp_implementation: str = "eager"
+    gated_mlp_implementation: Optional[str] = None
+    swiglu_mlp_implementation: Optional[str] = None
     rotary_pos_emb_implementation: str = "eager"
     load_balancing_loss_implementation: str = "eager"
     rms_norm_gated_implementation: str = "eager"

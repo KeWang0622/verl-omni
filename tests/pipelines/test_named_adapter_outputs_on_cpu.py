@@ -352,7 +352,7 @@ def test_request_artifact_selection_fails_before_engine_generation(monkeypatch, 
         default_sampling_params_list=[None],
         engine=SimpleNamespace(get_stage_metadata=lambda index: SimpleNamespace(stage_type="diffusion")),
     )
-    strategy = DiffusionStrategy(SimpleNamespace(engine=engine))
+    strategy = DiffusionStrategy(SimpleNamespace(config=SimpleNamespace(full_determinism=False), engine=engine))
     monkeypatch.setattr(strategy, "_diffusion_io_spec", lambda: QwenImagePipelineWithLogProb.diffusion_io_spec)
     with pytest.raises(ValueError, match="requested_outputs|undeclared artifacts"):
         strategy.preprocess_input(
@@ -407,8 +407,9 @@ def test_unknown_representation_is_not_treated_as_pixels(output_type):
         default_sampling_params_list=[None],
         engine=SimpleNamespace(get_stage_metadata=lambda index: SimpleNamespace(stage_type="diffusion")),
     )
+    strategy = DiffusionStrategy(SimpleNamespace(config=SimpleNamespace(full_determinism=False), engine=engine))
     with pytest.raises(ValueError, match="Unsupported diffusion output_type"):
-        DiffusionStrategy(SimpleNamespace(engine=engine)).preprocess_input(
+        strategy.preprocess_input(
             OmniRolloutRequest.from_generate_kwargs(prompt_ids=[1]),
             {"output_type": output_type},
             None,
@@ -653,13 +654,18 @@ def test_ltx_latent_forward_preserves_independent_audio_decode(monkeypatch, requ
     assert ("video_preview" in header["specs"]) == decode
 
 
-@pytest.mark.parametrize("adapter", ["qwen", "sd3"])
+@pytest.mark.parametrize("adapter", ["qwen", "sd3", "crd"])
 @pytest.mark.parametrize("request_preview", [False, True])
 def test_image_forward_keeps_preview_request_union_from_later_request(adapter, request_preview):
     from verl_omni.pipelines.qwen_image_flow_grpo.vllm_omni_rollout_adapter import QwenImagePipelineWithLogProb
+    from verl_omni.pipelines.sd3_crd.vllm_omni_rollout_adapter import StableDiffusion3CRDPipeline
     from verl_omni.pipelines.sd3_flow_grpo.vllm_omni_rollout_adapter import StableDiffusion3PipelineWithLogProb
 
-    cls = QwenImagePipelineWithLogProb if adapter == "qwen" else StableDiffusion3PipelineWithLogProb
+    cls = {
+        "qwen": QwenImagePipelineWithLogProb,
+        "sd3": StableDiffusion3PipelineWithLogProb,
+        "crd": StableDiffusion3CRDPipeline,
+    }[adapter]
     pipeline = object.__new__(cls)
     pipeline.device = torch.device("cpu")
     pipeline.vae_scale_factor = 8
@@ -701,6 +707,20 @@ def test_image_forward_keeps_preview_request_union_from_later_request(adapter, r
         for index in range(2)
     ]
     outputs = pipeline.forward(DiffusionRequestBatch(requests=requests))
+    if adapter == "crd":
+        assert pipeline.encode_prompt.call_count == 2
+        assert pipeline.diffuse.call_args.args[6] is False  # Sampling remains unguided.
+        for output in outputs:
+            embeddings = output.output["metadata"]["prompt_embeddings"]
+            assert embeddings["negative_prompt_embeds"] is not None
+            assert embeddings["negative_pooled_prompt_embeds"] is not None
+    elif adapter == "sd3":
+        assert pipeline.encode_prompt.call_count == 1
+        assert pipeline.diffuse.call_args.args[6] is False
+        for output in outputs:
+            embeddings = output.output["metadata"]["prompt_embeddings"]
+            assert embeddings["negative_prompt_embeds"] is None
+            assert embeddings["negative_pooled_prompt_embeds"] is None
     assert pipeline.vae.decode.call_count == int(request_preview)
     for index, output in enumerate(outputs):
         header = output.output["metadata"]["media_artifacts"]

@@ -14,6 +14,7 @@
 import logging
 import os
 import time
+import traceback
 
 import torch
 from verl.utils.device import get_visible_devices_keyword
@@ -70,6 +71,40 @@ def _bucket_is_delta_flush(weights: list) -> bool:
     return bool(weights) and weights[0][0].partition("#")[0] == SPEC_NAME
 
 
+def _peft_misroute(weights: list) -> RuntimeError | None:
+    """The fail-loud error when PEFT-wrapped names arrive at a replica with no LoRA peft_config."""
+    if any(name.startswith("base_model.") for name, _ in weights):
+        return RuntimeError(
+            "PEFT-wrapped names reached a non-LoRA load path: this replica has "
+            "no LoRA peft_config for the sync, so the adapters cannot be "
+            "routed to the LoRA manager"
+        )
+    return None
+
+
+def _bucket_load_error(load_bucket, weights: list, **kwargs) -> Exception | None:
+    """Load one bucket of the weight stream and return its error instead of raising it.
+
+    A receive callback that raises leaves the sender waiting for the rest of the stream,
+    so the caller keeps draining and raises the error once ``receive_weights`` returns.
+    The error keeps its traceback as a note only: the frames hold ``weights``, views into
+    the receiver's IPC buffer, which must be released before the final bucket is acked.
+    """
+    try:
+        load_bucket(weights, **kwargs)
+    except Exception as err:
+        err.add_note("".join(traceback.format_exception(err)).rstrip())
+        pending, seen = [err], set()
+        while pending:
+            exc = pending.pop()
+            if exc is not None and id(exc) not in seen:
+                seen.add(id(exc))
+                exc.__traceback__ = None
+                pending += [exc.__cause__, exc.__context__]
+        return err
+    return None
+
+
 class vLLMOmniColocateWorkerExtension(CustomPipelineWorkerExtension):
     """
     The class for vLLM-Omni's worker to inherit from, in the colocate setting.
@@ -89,6 +124,13 @@ class vLLMOmniColocateWorkerExtension(CustomPipelineWorkerExtension):
     def __new__(cls, **kwargs):
         set_death_signal()
 
+        if os.environ.get("VERL_FULL_DETERMINISM", "0") == "1":
+            verl_seed = os.environ.get("VERL_SEED")
+            if verl_seed is not None:
+                from verl.workers.engine.utils import enable_full_determinism
+
+                enable_full_determinism(seed=int(verl_seed))
+
         # 1. patch for Lora
         VLLMOmniHijack.hijack()
         # 2. Teach the AR runners to return the thinker's last-layer hidden states
@@ -103,15 +145,6 @@ class vLLMOmniColocateWorkerExtension(CustomPipelineWorkerExtension):
         # (vLLM core's `return_hidden_states`) into vllm-omni as a wire field.
         apply_hidden_states_patches()
 
-        vllm_config = kwargs.get("vllm_config")
-        if vllm_config is not None and any(
-            architecture in {"Qwen3OmniMoeForConditionalGeneration", "Qwen3OmniMoeThinkerForConditionalGeneration"}
-            for architecture in vllm_config.model_config.architectures
-        ):
-            from verl_omni.utils.vllm_omni.patch import patch_qwen3_omni_thinker_forward
-
-            patch_qwen3_omni_thinker_forward()
-
         return super().__new__(cls)
 
     def set_pending_lora_peft_config(self, peft_config: dict | None = None):
@@ -125,16 +158,6 @@ class vLLMOmniColocateWorkerExtension(CustomPipelineWorkerExtension):
         later full-weight sync is not misrouted.
         """
         self._pending_lora_peft_config = peft_config
-
-    def _move_diffusion_lora_stacks_to_device(self) -> None:
-        """Move unregistered LoRA stacks to the worker device before execution."""
-        # TODO(@NancyFyong): Move this into vLLM-Omni's DiffusionLoRAManager.
-        manager = getattr(self, "lora_manager", None)
-        for module in getattr(manager, "_lora_modules", {}).values():
-            for name in ("lora_a_stacked", "lora_b_stacked"):
-                tensors = getattr(module, name, None)
-                if tensors is not None:
-                    setattr(module, name, tuple(tensor.to(self.device, non_blocking=True) for tensor in tensors))
 
     def _get_standard_weight_model_and_config(self):
         """Return ``(model, model_config)`` for the standard (non-LoRA) AR weight path.
@@ -252,8 +275,6 @@ class vLLMOmniColocateWorkerExtension(CustomPipelineWorkerExtension):
                 )
             t2 = time.perf_counter()
             self.add_lora(lora_request)
-            if self._get_standard_weight_model_and_config() is None:
-                self._move_diffusion_lora_stacks_to_device()
             t3 = time.perf_counter()
             logger.debug("add_lora took %.3f ms", (t3 - t2) * 1000)
             logger.debug(
@@ -272,31 +293,54 @@ class vLLMOmniColocateWorkerExtension(CustomPipelineWorkerExtension):
             logger.info("Loading standard weights (async)")
             if delta_flush is True:
                 delta_state: dict = {}
-                receiver.receive_weights(
-                    on_bucket_received=lambda weights, is_last=False, *args, **kwargs: self._apply_delta_bucket(
-                        weights, delta_state, is_last=is_last
-                    )
-                )
+                misroute: Exception | None = None
+
+                def _delta_bucket(weights, is_last=False, *args, **kwargs):
+                    nonlocal misroute
+                    if misroute is not None:
+                        # Keep draining so the sender completes its stream and the
+                        # adapter surfaces the error below instead of blocking.
+                        return
+                    if (err := _peft_misroute(weights)) is not None:
+                        misroute = err
+                        return
+                    misroute = _bucket_load_error(self._apply_delta_bucket, weights, state=delta_state, is_last=is_last)
+
+                receiver.receive_weights(on_bucket_received=_delta_bucket)
+                if misroute is not None:
+                    raise misroute
                 self._finish_delta_stream(delta_state)
                 return
 
             delta_ctx = {"delta": None}
+            misroute: Exception | None = None
 
             def _route_bucket(weights, is_last=False, *args, **kwargs):
+                nonlocal misroute
                 # delta_ctx carries the sniffed routing flag and, once delta is
                 # detected, the lazy applier state (see _apply_delta_bucket).
                 # A zero-flush sync still delivers one empty terminal bucket; that
                 # must stay a no-op, not a dense load_weights([]) / post-load pass.
                 # Once a delta stream has started, an empty trailing bucket still
                 # has to reach the applier so is_last can close the flush.
+                if misroute is not None:
+                    # Keep draining so the sender completes its stream and the
+                    # adapter surfaces the error below instead of blocking.
+                    return
                 if delta_ctx["delta"] is None:
                     if not weights:
                         return
                     delta_ctx["delta"] = _bucket_is_delta_flush(weights)
                 if delta_ctx["delta"]:
-                    self._apply_delta_bucket(weights, delta_ctx, is_last=is_last)
+                    if (err := _peft_misroute(weights)) is not None:
+                        misroute = err
+                        return
+                    misroute = _bucket_load_error(self._apply_delta_bucket, weights, state=delta_ctx, is_last=is_last)
                 elif weights:
-                    dense_on_bucket(weights)
+                    if (err := _peft_misroute(weights)) is not None:
+                        misroute = err
+                        return
+                    misroute = _bucket_load_error(dense_on_bucket, weights)
 
             standard = self._get_standard_weight_model_and_config()
             if standard is not None:
@@ -327,6 +371,8 @@ class vLLMOmniColocateWorkerExtension(CustomPipelineWorkerExtension):
                         model.load_weights(weights)
 
                     receiver.receive_weights(on_bucket_received=_route_bucket)
+                    if misroute is not None:
+                        raise misroute
                     if delta_ctx["delta"]:
                         self._finish_delta_stream(delta_ctx)
                     elif delta_ctx["delta"] is False:
@@ -358,6 +404,8 @@ class vLLMOmniColocateWorkerExtension(CustomPipelineWorkerExtension):
                         model.load_weights([(name, tensor.clone()) for name, tensor in weights])
 
                     receiver.receive_weights(on_bucket_received=_route_bucket)
+                    if misroute is not None:
+                        raise misroute
                     if delta_ctx["delta"]:
                         self._finish_delta_stream(delta_ctx)
                     elif delta_ctx["delta"] is False:
@@ -378,6 +426,8 @@ class vLLMOmniColocateWorkerExtension(CustomPipelineWorkerExtension):
                     load_fn(weights)
 
                 receiver.receive_weights(on_bucket_received=_route_bucket)
+                if misroute is not None:
+                    raise misroute
                 if delta_ctx["delta"]:
                     self._finish_delta_stream(delta_ctx)
 

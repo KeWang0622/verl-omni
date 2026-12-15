@@ -31,8 +31,9 @@ Usage:
     python tests/special_e2e/run_flowgrpo_minimax_h3_tiny.py \
         --task all --num-gpus 2 --actor-sp 2 --total-steps 2
 
-The GPU-smoke harness passes ``--task t2va`` explicitly to keep CI within its
-time budget; FL2VA and Ref2VA remain available for targeted manual validation.
+The GPU-smoke harness runs FL2VA and Ref2VA through this runner, each as its
+own test (``--task fl2va`` and ``--task ref2va``) so a failure names the broken
+task; its T2VA test uses ``run_minimax_h3_imagebind_smoke.sh`` instead.
 
 Env overrides:
     MODEL_PATH  Tiny H3 checkpoint (default ``~/models/tiny-random/minimax-h3``)
@@ -234,7 +235,6 @@ def _hydra_overrides(
         f"actor_rollout_ref.rollout.n={n_resp_per_prompt}",
         "actor_rollout_ref.rollout.seed=42",
         f"actor_rollout_ref.rollout.agent.num_workers={max(1, num_gpus // rollout_tp)}",
-        "actor_rollout_ref.rollout.agent.default_agent_loop=minimax_h3_diffusion_single_turn_agent",
         "actor_rollout_ref.rollout.load_format=safetensors",
         "actor_rollout_ref.rollout.layered_summon=True",
         "actor_rollout_ref.rollout.calculate_log_probs=True",

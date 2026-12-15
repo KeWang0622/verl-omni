@@ -1,6 +1,6 @@
 # Qwen-Image FlowGRPO
 
-Last updated: 09/23/2026
+Last updated: 11/09/2026
 
 See the [FlowGRPO trainer guide](../../../docs/examples/flowgrpo_trainer.md) for installation, OCR data and
 reward-model setup.
@@ -8,7 +8,7 @@ reward-model setup.
 ## VeOmni LoRA
 
 VeOmni 0.1.12 or newer is required for native LoRA injection and adapter-to-rollout synchronization. Install it
-as described in [Installing VeOmni alongside vLLM 0.30.0](../../../docs/start/engine_backends.md#installing-veomni-alongside-vllm-0300):
+as described in [Installing VeOmni alongside vLLM](../../../docs/start/engine_backends.md#installing-veomni-alongside-vllm):
 
 ```bash
 bash examples/flowgrpo_trainer/qwen_image/run_qwen_image_ocr_lora_veomni.sh
@@ -22,7 +22,8 @@ With VeOmni, actor and reference attention come from `veomni_config.attn_impleme
 `flash_attention_3_hub` for every model (the recipe uses `flash_attention_3_hub`, matching the rollout's
 `FLASH_ATTN_3_HUB`).
 
-The tiny LoRA smoke is a standalone script and is not part of the GPU smoke CI:
+The tiny LoRA smoke runs in `ci-e2e-diffusion` and can also be run locally.
+Set `MODEL_PATH` to reuse a tiny checkpoint. Otherwise, the script builds one offline.
 
 ```bash
 NUM_GPUS=2 BACKEND=veomni bash tests/special_e2e/run_flowgrpo_qwen_image_veomni_lora.sh

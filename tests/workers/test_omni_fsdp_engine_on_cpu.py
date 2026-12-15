@@ -329,6 +329,29 @@ def test_prepare_model_inputs_applies_registered_adapter_hook():
     assert output_args == {"base": True}
 
 
+@pytest.mark.parametrize(
+    ("mixed_precision", "expected_dtype"),
+    [(None, torch.bfloat16), ({"param_dtype": "bf16"}, torch.bfloat16), ({"param_dtype": "fp32"}, torch.float32)],
+)
+def test_weight_sync_uses_actor_compute_dtype(mixed_precision, expected_dtype):
+    omni_impl = _get_omni_impl_module()
+    engine = object.__new__(omni_impl.OmniFSDPEngine)
+    engine.engine_config = types.SimpleNamespace(mixed_precision=mixed_precision)
+    engine.module = MagicMock()
+    engine.model_config = _make_mock_model_config()
+    engine._uses_fsdp2_cpu_offload_policy = True
+    engine._is_offload_param = False
+
+    with (
+        patch.object(omni_impl, "log_gpu_memory_usage"),
+        patch.object(omni_impl, "export_lora_for_sync", return_value=(iter(()), None)) as export,
+    ):
+        engine.get_per_tensor_param(base_sync_done=True)
+
+    assert export.call_args.kwargs["full_weight_dtype"] is expected_dtype
+    assert export.call_args.kwargs["is_diffusers"] is False
+
+
 # ---------------------------------------------------------------------------
 # ``collect_lora_params`` import source
 # ---------------------------------------------------------------------------
@@ -659,6 +682,86 @@ def test_build_lora_module_skips_when_lora_dtype_none():
         assert engine._build_lora_module(fake_module) is fake_module
 
 
+def test_omni_fsdp_engine_registers_named_ema_adapter_and_supports_ema_update():
+    """``OmniFSDPEngine`` mixes in ``LoRAAdapterMixin`` for multi-adapter EMA self-distillation."""
+    pytest.importorskip("peft")
+    from peft import LoraConfig, TaskType, get_peft_model
+    from transformers import Qwen2Config, Qwen2ForCausalLM
+
+    from verl_omni.workers.engine.lora_adapter_mixin import LoRAAdapterMixin
+
+    omni_impl = _get_omni_impl_module()
+    assert issubclass(omni_impl.OmniFSDPEngine, LoRAAdapterMixin)
+    assert issubclass(omni_impl.OmniFSDPEngine, omni_impl.FSDPEngineWithLMHead)
+
+    cfg = Qwen2Config(
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+    )
+    base = Qwen2ForCausalLM(cfg).to(torch.bfloat16)
+    peft_model = get_peft_model(
+        base,
+        LoraConfig(
+            task_type=TaskType.CAUSAL_LM,
+            r=4,
+            lora_alpha=8,
+            target_modules=["q_proj", "v_proj"],
+            bias="none",
+        ),
+    )
+
+    model_config = _make_mock_model_config(
+        lora_rank=4,
+        lora_alpha=8,
+        lora_adapter_path=None,
+        lora_dtype="float32",
+        policy_state_adapters=("default", "ema"),
+        lora={"merge": False},
+    )
+    engine = object.__new__(omni_impl.OmniFSDPEngine)
+    engine.model_config = model_config
+    engine._is_offload_param = False
+
+    with patch.object(omni_impl.FSDPEngineWithLMHead, "_build_lora_module", return_value=peft_model):
+        built = engine._build_lora_module(base)
+
+    engine.module = built
+    assert set(built.peft_config.keys()) == {"default", "ema"}
+    trainable = {name for name, param in built.named_parameters() if param.requires_grad}
+    assert trainable and all(".default." in name for name in trainable)
+    assert all(param.dtype == torch.float32 for name, param in built.named_parameters() if ".lora_" in name)
+
+    with torch.no_grad():
+        for name, param in built.named_parameters():
+            if ".lora_A.default." in name or ".lora_B.default." in name:
+                param.fill_(2.0)
+            elif ".lora_A.ema." in name or ".lora_B.ema." in name:
+                param.fill_(0.0)
+
+    engine.ema_update_adapter("default", "ema", decay=0.5)
+    for name, param in built.named_parameters():
+        if ".lora_A.ema." in name or ".lora_B.ema." in name:
+            torch.testing.assert_close(param, torch.full_like(param, 1.0))
+            assert not param.requires_grad
+        elif ".lora_A.default." in name or ".lora_B.default." in name:
+            assert param.requires_grad
+
+    engine.copy_adapter("default", "ema")
+    for name, param in built.named_parameters():
+        if ".lora_A.ema." in name or ".lora_B.ema." in name:
+            torch.testing.assert_close(param, torch.full_like(param, 2.0))
+
+    # disable_adapter() must still work on PeftModel for ref_in_actor and use_adapter("reference").
+    with engine.disable_adapter():
+        pass
+    with engine.use_adapter("reference"):
+        pass
+
+
 # ---------------------------------------------------------------------------
 # Direct preference forward lifecycle
 # ---------------------------------------------------------------------------
@@ -769,9 +872,9 @@ class TestAdapterNameForwarding:
         engine = object.__new__(omni_impl.OmniFSDPEngine)
         engine.module = module
         engine.model_config = _make_mock_model_config()
+        engine.engine_config = types.SimpleNamespace(mixed_precision=None)
         engine._uses_fsdp2_cpu_offload_policy = True
         engine._is_offload_param = False
-        engine._qat_enabled = False
 
         captured = {}
 
@@ -795,25 +898,29 @@ class TestAdapterNameForwarding:
 
 class TestDeltaShardExportGate:
     """The omni engine's inherited shard export is valid only for full-weight,
-    non-QAT runs; the other export paths rename/revalue tensors (RFC #38 audit)."""
-
-    def test_shard_export_fails_closed_under_qat(self):
-        omni_impl = _get_omni_impl_module()
-        engine = object.__new__(omni_impl.OmniFSDPEngine)
-        engine._qat_enabled = True
-        with pytest.raises(NotImplementedError, match="QAT"):
-            engine.get_per_tensor_param_shard()
+    bf16 runs; the other export paths rename/revalue tensors or cast to a
+    different dtype (RFC #38 audit)."""
 
     def test_shard_export_fails_closed_under_lora(self):
         omni_impl = _get_omni_impl_module()
         engine = object.__new__(omni_impl.OmniFSDPEngine)
-        engine._qat_enabled = False
         engine.module = types.SimpleNamespace(peft_config={"default": object()})
         with pytest.raises(NotImplementedError, match="full-weight"):
             engine.get_per_tensor_param_shard()
 
+    def test_shard_export_fails_closed_under_non_bf16_param_dtype(self):
+        # The inherited shard export casts floating shards to bfloat16; with a
+        # config-derived full-export dtype the seed and steady syncs would
+        # diverge in dtype, so the gate must reject anything but bf16.
+        omni_impl = _get_omni_impl_module()
+        engine = object.__new__(omni_impl.OmniFSDPEngine)
+        engine.module = types.SimpleNamespace()
+        engine.engine_config = types.SimpleNamespace(mixed_precision={"param_dtype": "fp32"})
+        with pytest.raises(NotImplementedError, match="bfloat16"):
+            engine.get_per_tensor_param_shard()
+
     def test_shard_export_delegates_to_verl_when_full_weight(self, monkeypatch):
-        """Full-weight, non-QAT: the inherited export yields identity-named local
+        """Full-weight, bf16: the inherited export yields identity-named local
         shards matching the plain state_dict (the audit's positive case)."""
         omni_impl = _get_omni_impl_module()
         from verl.workers.engine.fsdp import transformer_impl
@@ -821,10 +928,10 @@ class TestDeltaShardExportGate:
         monkeypatch.setattr(transformer_impl, "get_device_id", lambda: torch.device("cpu"))
 
         engine = object.__new__(omni_impl.OmniFSDPEngine)
-        engine._qat_enabled = False
         engine._uses_fsdp2_cpu_offload_policy = False
         engine._is_offload_param = False
         engine.module = torch.nn.Linear(3, 2, bias=False)
+        engine.engine_config = types.SimpleNamespace(mixed_precision=None)
 
         ((name, local, spec),) = list(engine.get_per_tensor_param_shard()[0])
         assert name == "weight"  # no conversion mapping, no prefix on the omni path
@@ -914,9 +1021,7 @@ def test_build_fsdp_module_injects_ignored_params_on_root_only(monkeypatch):
     # No adapter-declared subtrees: the override still runs the fsdp2 build rather
     # than delegating, with an empty ignored set.
     delegated = []
-    monkeypatch.setattr(
-        omni_impl.OmniFSDPEngine.__bases__[0], "_build_fsdp_module", lambda self, m: delegated.append(m)
-    )
+    monkeypatch.setattr(omni_impl.FSDPEngineWithLMHead, "_build_fsdp_module", lambda self, m: delegated.append(m))
     engine = _fsdp2_engine(omni_impl, module, None)
     engine._build_fsdp_module(module)
     assert delegated == []
