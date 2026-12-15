@@ -97,7 +97,7 @@ states instead of re-noised endpoints.
 | Layer | What it does | Code |
 |---|---|---|
 | Math | `art_guidance`, `art_pairwise_labels`, `art_reference_drift`, `art_loss` (pure tensors). | `verl_omni/trainer/diffusion/diffusion_art.py` |
-| Rollout adapters | Deterministic rollouts with the `old` adapter that keep every visited fp32 state: Qwen-Image (`all_latents` with `T + 1` entries). | `verl_omni/pipelines/qwen_image_diffusion_art/` |
+| Rollout adapters | Deterministic rollouts with the `old` adapter that keep every visited fp32 state: Qwen-Image (`all_latents` with `T + 1` entries) and MiniMax-H3 text-to-audio-video (the official Euler sampler with every state recorded: `all_latents` with `T + 1` entries as width-32 tokens `[video rows x3 \| audio rows]`, `video_seq_len`, and `all_segment_timesteps` because H3 denoises video and audio on different sigma grids). | `verl_omni/pipelines/qwen_image_diffusion_art/`, `verl_omni/pipelines/minimax_h3_diffusion_art/` |
 | Batch preparation | Computes `G(c)` per `uid` (per modality for audio-video latents) from the endpoints and rewards, draws the states to train from the first `T - 1` ODE positions (`algorithm.art_exclude_final_step`, as in the paper's recipes) times `algorithm.timestep_fraction`, or the Flash pair, writes `train_latents`, `train_timesteps`, `train_timesteps_next`, `art_guidance` (+ `art_anchor`, `train_latents_next`); drops the raw trajectory; reorders rows so every update gets `n / updates` trajectories of every prompt. | `DiffusionARTLoss.prepare_actor_batch` |
 | Actor loss | Trust-region-masked frozen-target MSE, `1/\|B\|` average with masked items in the denominator; per-modality losses combined with `art_video_weight` / `art_audio_weight`. | `DiffusionARTLoss` in `verl_omni/trainer/diffusion/diffusion_algos.py` |
 | FSDP engine | `diffusion_art_model`: `old`-adapter and current velocities at `(train_latents[:, s], train_timesteps[:, s])`; no reference forward. | `ARTDiffusersFSDPEngine` in `verl_omni/workers/engine/fsdp/diffusers_impl.py` |
@@ -157,11 +157,11 @@ paper's on-policy, EMA-free setting.
   covariance has RMS below `1e-5`.
 - Only the `velocity_linear_sigma` and `velocity_uniform` loss weightings are
   implemented; the reference also offers an `x0`-space variant.
-- Only a Qwen-Image adapter pair is registered. Other architectures follow the same
-  pattern (a thin subclass per architecture). When a rollout denoises its modalities
-  on different sigma grids the loss takes a per-segment flow time (`segment_sigma`,
-  from the rollout's `all_segment_timesteps`) so the trust-region mask and the `t`
-  weighting use each modality's own sigma.
+- Qwen-Image and MiniMax-H3 (text-to-audio-video only) adapter pairs are registered.
+  Other architectures follow the same pattern (a thin subclass per architecture).
+  For H3 the loss takes a per-segment flow time (`segment_sigma`, from the rollout's
+  `all_segment_timesteps`) so the trust-region mask and the `t` weighting use each
+  modality's own sigma.
 - The paper selects a per-trajectory random subset of ODE positions; here
   `algorithm.timestep_fraction < 1` subsamples the visited states per row with
   DiffusionNFT's permutation helper, reseeded every rollout with
@@ -228,7 +228,7 @@ trainer.v1.sampler.drop_incomplete_groups=True   # v1 trainer (main_diffusion_v1
   `actor_rollout_ref.actor.shuffle=false`; the guidance still uses the full group.
 - `algorithm.art_restore_zero_signal`: in scalar mode, rows of constant-reward
   (zero-guidance) prompts train toward $v_{\text{old}}$ instead of contributing
-  zero. Default `false`. The
+  zero. Default `false`; the MiniMax-H3 recipe sets `true`. The
   reference enables it in its HunyuanVideo and Wan paper recipes; its image
   recipes reject it and its MiniMax-H3 backend has no restoration anchors.
 - `algorithm.art_timestep_selection`: `configured` (default; the pool above times
@@ -298,6 +298,14 @@ TensorDict and would collide).
 
 ## Reference Examples
 
+[`examples/diffusionart_trainer/minimax_h3/run_minimax_h3_t2va_art_lora.sh`](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionart_trainer/minimax_h3/run_minimax_h3_t2va_art_lora.sh)
+is the DiffusionNFT MiniMax-H3 text-to-audio-video recipe with only the algorithm
+swapped (same data, CLAP + ImageBind rewards, LoRA, learning rate, rollout and
+validation settings), for a like-for-like comparison; it is WIP. With CLAP +
+ImageBind alone — neither scorer measures picture quality — ART reaches a higher reward than
+DiffusionNFT by darkening and freezing the video; pair it with a visual reward
+(VideoAlign / HPSv3) before reading the reward as quality.
+
 [`examples/diffusionart_trainer/qwen_image/run_qwen_image_ocr_lora.sh`](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionart_trainer/qwen_image/run_qwen_image_ocr_lora.sh)
 post-trains `Qwen/Qwen-Image` with LoRA on the OCR task using
 `Qwen/Qwen3-VL-8B-Instruct` as the reward model, with the same data, reward and
@@ -309,7 +317,10 @@ LoRA settings as the DiffusionNFT Qwen-Image recipe. See the
 CPU math tests plus golden equivalence to the authors' code
 (`tests/trainer/diffusion/test_diffusionart_*_on_cpu.py`; fixture generated from
 vanzll/DiffusionART @ `8652c8a`, whose `src/visual_rl/algorithms/` code is
-unchanged through `b51e6ec`, 2026-10-30). The GPU smoke entry (tiny Qwen-Image,
-4 steps) passed on 8×B200 on 2026-10-15 and again on 2026-11-04, before main moved
-to its current vLLM-Omni pin and the named reward models; it has not been re-run
-since. No convergence claim is made here.
+unchanged through `b51e6ec`, 2026-10-30). Both GPU smoke entries (tiny Qwen-Image,
+4 steps; tiny MiniMax-H3, 1 step) passed on 8×B200 on 2026-10-15 and again on
+2026-11-04, before main moved to its current vLLM-Omni pin and the named reward
+models; they have not been re-run since. With that pin the MiniMax-H3 rollout records
+states through the denoise loop's `update_progress` hook (formerly `on_step`). The MiniMax-H3
+comparison runs made during development predate the per-prompt update
+split, zero-signal restoration and Flash. No convergence claim is made here.

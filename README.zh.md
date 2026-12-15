@@ -150,15 +150,19 @@
     <td>✅ 已支持</td>
   </tr>
   <tr>
-    <td rowspan="2"><b>MiniMax-H3</b></td>
-    <td rowspan="2">扩散生成模型</td>
-    <td rowspan="2">任意模态 → 视频 + 音频</td>
+    <td rowspan="3"><b>MiniMax-H3</b></td>
+    <td rowspan="3">扩散生成模型</td>
+    <td rowspan="3">任意模态 → 视频 + 音频</td>
     <td>DiffusionNFT</td>
     <td>✅ 已支持</td>
   </tr>
   <tr>
     <td>FlowGRPO</td>
     <td>✅ 已支持</td>
+  </tr>
+  <tr>
+    <td><a href="docs/algo/diffusionart.md">DiffusionART</a></td>
+    <td>开发中 (WIP)</td>
   </tr>
   <tr>
     <td><b><a href="examples/diffusionnft_trainer/minimax_h3_image/README.md">MiniMax-H3-Image</a></b></td>

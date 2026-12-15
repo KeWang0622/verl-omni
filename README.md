@@ -166,15 +166,19 @@ Visit our [documentation](https://verl-omni.readthedocs.io/en/latest/index.html)
     <td>CPU tested; accelerator validation pending</td>
   </tr>
   <tr>
-    <td rowspan="2"><b>MiniMax-H3</b></td>
-    <td rowspan="2">Diffusion generator</td>
-    <td rowspan="2">Any → Video + Audio</td>
+    <td rowspan="3"><b>MiniMax-H3</b></td>
+    <td rowspan="3">Diffusion generator</td>
+    <td rowspan="3">Any → Video + Audio</td>
     <td>DiffusionNFT</td>
     <td>✅</td>
   </tr>
   <tr>
     <td>FlowGRPO</td>
     <td>✅</td>
+  </tr>
+  <tr>
+    <td><a href="docs/algo/diffusionart.md">DiffusionART</a></td>
+    <td>WIP</td>
   </tr>
   <tr>
     <td><b><a href="examples/diffusionnft_trainer/minimax_h3_image/README.md">MiniMax-H3-Image</a></b></td>
