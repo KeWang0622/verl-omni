@@ -97,13 +97,13 @@ states instead of re-noised endpoints.
 | Layer | What it does | Code |
 |---|---|---|
 | Math | `art_guidance`, `art_pairwise_labels`, `art_reference_drift`, `art_loss` (pure tensors). | `verl_omni/trainer/diffusion/diffusion_art.py` |
-| Rollout adapters | Deterministic rollouts with the `old` adapter that keep every visited fp32 state: Qwen-Image (`all_latents` with `T + 1` entries). | `verl_omni/pipelines/qwen_image_diffusion_art/` |
+| Rollout adapters | Deterministic rollouts with the `old` adapter that keep every visited fp32 state: Qwen-Image (`all_latents` with `T + 1` entries) and LTX-2.3 text-to-audio-video (`all_latents` + `all_next_latents` over the unified `[video \| audio]` tokens, `video_seq_len`). | `verl_omni/pipelines/qwen_image_diffusion_art/`, `verl_omni/pipelines/ltx2_diffusion_art/` |
 | Batch preparation | Computes `G(c)` per `uid` (per modality for audio-video latents) from the endpoints and rewards, draws the states to train from the first `T - 1` ODE positions (`algorithm.art_exclude_final_step`, as in the paper's recipes) times `algorithm.timestep_fraction`, or the Flash pair, writes `train_latents`, `train_timesteps`, `train_timesteps_next`, `art_guidance` (+ `art_anchor`, `train_latents_next`); drops the raw trajectory; reorders rows so every update gets `n / updates` trajectories of every prompt. | `DiffusionARTLoss.prepare_actor_batch` |
 | Actor loss | Trust-region-masked frozen-target MSE, `1/\|B\|` average with masked items in the denominator; per-modality losses combined with `art_video_weight` / `art_audio_weight`. | `DiffusionARTLoss` in `verl_omni/trainer/diffusion/diffusion_algos.py` |
 | FSDP engine | `diffusion_art_model`: `old`-adapter and current velocities at `(train_latents[:, s], train_timesteps[:, s])`; no reference forward. | `ARTDiffusersFSDPEngine` in `verl_omni/workers/engine/fsdp/diffusers_impl.py` |
 | Golden test | Guidance, loss, masks and gradient reproduce the authors' `art_scalar_covariance` / `art_loss` (vanzll/DiffusionART @ `8652c8a`) to fp32 round-off on a stored fixture. | `tests/trainer/diffusion/test_diffusionart_golden_on_cpu.py` |
 
-**Audio-video routing.** For audio-video latents the guidance is computed separately for the
+**Audio-video routing.** For LTX-2.3 the guidance is computed separately for the
 video and audio tokens, each from its own reward: `G_video = Cov(R_video, x0_video | c)`,
 `G_audio = Cov(R_audio, x0_audio | c)`, each unit-RMS. `R_video` / `R_audio` are
 weighted sums of the named reward components (standardised per component like
@@ -118,7 +118,11 @@ LoRA adapter at the cached state rather than cached from the vLLM-Omni rollout,
 so it equals the rollout prediction up to the numerical difference between the
 two execution backends *provided the training forward applies the same CFG as
 the rollout*; the trainer rejects configs whose `model.pipeline` and
-`rollout.pipeline` guidance scales differ. Also,
+`rollout.pipeline` guidance scales differ (comparing the scales each side
+applies, so an unset per-modality CFG counts as `guidance_scale`), and configs
+whose training rollout uses STG, modality or rescale guidance, which the
+CFG-only training forward cannot reproduce (validation rollouts may use them;
+the LTX-2.3 adapter defaults unset ones to neutral). Also,
 `algorithm.art_log_rollout_velocity_gap=true` ships the next rollout state so the
 actor logs `actor/old_rollout_gap = mean((v_old - v_rollout)^2)` with
 $v_{\text{rollout}}$ the Euler velocity implied by consecutive states. The
@@ -157,11 +161,11 @@ paper's on-policy, EMA-free setting.
   covariance has RMS below `1e-5`.
 - Only the `velocity_linear_sigma` and `velocity_uniform` loss weightings are
   implemented; the reference also offers an `x0`-space variant.
-- Only a Qwen-Image adapter pair is registered. Other architectures follow the same
-  pattern (a thin subclass per architecture). When a rollout denoises its modalities
-  on different sigma grids the loss takes a per-segment flow time (`segment_sigma`,
-  from the rollout's `all_segment_timesteps`) so the trust-region mask and the `t`
-  weighting use each modality's own sigma.
+- Qwen-Image and LTX-2.3 (text-to-audio-video only) adapter pairs are registered.
+  Other architectures follow the same pattern (a thin subclass per architecture).
+  When a rollout denoises its modalities on different sigma grids the loss takes a
+  per-segment flow time (`segment_sigma`, from the rollout's `all_segment_timesteps`)
+  so the trust-region mask and the `t` weighting use each modality's own sigma.
 - The paper selects a per-trajectory random subset of ODE positions; here
   `algorithm.timestep_fraction < 1` subsamples the visited states per row with
   DiffusionNFT's permutation helper, reseeded every rollout with
@@ -228,7 +232,7 @@ trainer.v1.sampler.drop_incomplete_groups=True   # v1 trainer (main_diffusion_v1
   `actor_rollout_ref.actor.shuffle=false`; the guidance still uses the full group.
 - `algorithm.art_restore_zero_signal`: in scalar mode, rows of constant-reward
   (zero-guidance) prompts train toward $v_{\text{old}}$ instead of contributing
-  zero. Default `false`. The
+  zero. Default `false`; the LTX-2.3 recipe sets `true`. The
   reference enables it in its HunyuanVideo and Wan paper recipes; its image
   recipes reject it and its MiniMax-H3 backend has no restoration anchors.
 - `algorithm.art_timestep_selection`: `configured` (default; the pool above times
@@ -298,6 +302,21 @@ TensorDict and would collide).
 
 ## Reference Examples
 
+[`examples/diffusionart_trainer/ltx2/run_ltx2_t2av_art_lora.sh`](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionart_trainer/ltx2/run_ltx2_t2av_art_lora.sh)
+post-trains LTX-2.3 text-to-audio-video with LoRA on the OmniNFT reward set
+(VideoAlign, HPSv3, AudioBox, CLAP, DeSync) with exactly the OmniNFT LTX-2.3
+recipe's data, rewards, routing, LoRA and rollout settings, changing only the
+algorithm, so the two can be compared like-for-like (the comparison runs made
+with this recipe used an earlier OmniNFT recipe, validated at 512x768 on 8
+prompts; this script validates at 256x384 on 16). The reward
+path differs from OmniNFT's on purpose: OmniNFT reads the per-component reward
+matrix from `reward.aggregation=preserve_components`, which the reward manager
+allows only for `omni_nft`; DiffusionART keeps `reward.aggregation=weighted_sum`
+and routes the per-component `reward/<name>` extra-info scores that aggregation
+attaches, with `algorithm.art_modality_reward_weights` (or `routing_weights`).
+Unifying the two would change both the reward manager and the actor batch
+contract and is left to a follow-up.
+
 [`examples/diffusionart_trainer/qwen_image/run_qwen_image_ocr_lora.sh`](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionart_trainer/qwen_image/run_qwen_image_ocr_lora.sh)
 post-trains `Qwen/Qwen-Image` with LoRA on the OCR task using
 `Qwen/Qwen3-VL-8B-Instruct` as the reward model, with the same data, reward and
@@ -312,4 +331,7 @@ vanzll/DiffusionART @ `8652c8a`, whose `src/visual_rl/algorithms/` code is
 unchanged through `b51e6ec`, 2026-10-30). The GPU smoke entry (tiny Qwen-Image,
 4 steps) passed on 8×B200 on 2026-10-15 and again on 2026-11-04, before main moved
 to its current vLLM-Omni pin and the named reward models; it has not been re-run
-since. No convergence claim is made here.
+since. The LTX-2.3
+comparison runs made during development predate the per-prompt update
+split, zero-signal restoration, Flash and the neutral STG default of the LTX-2.3
+rollout. No convergence claim is made here.

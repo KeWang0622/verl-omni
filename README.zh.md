@@ -139,15 +139,19 @@
     <td>✅ 已支持</td>
   </tr>
   <tr>
-    <td rowspan="2">LTX2.3</td>
-    <td rowspan="2">扩散生成模型</td>
-    <td rowspan="2">文本 → 视频 + 音频</td>
+    <td rowspan="3">LTX2.3</td>
+    <td rowspan="3">扩散生成模型</td>
+    <td rowspan="3">文本 → 视频 + 音频</td>
     <td>FlowGRPO</td>
     <td>✅ 已支持</td>
   </tr>
   <tr>
     <td><a href="examples/omninft_trainer/README.md">OmniNFT</a></td>
     <td>✅ 已支持</td>
+  </tr>
+  <tr>
+    <td><a href="docs/algo/diffusionart.md">DiffusionART</a></td>
+    <td>开发中 (WIP)</td>
   </tr>
   <tr>
     <td rowspan="2"><b>MiniMax-H3</b></td>
