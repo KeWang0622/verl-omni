@@ -241,15 +241,24 @@ class TestRolloutAdapter:
             update_mask=torch.ones(rows, dtype=torch.bool), audio_update_mask=torch.ones(arows, dtype=torch.bool)
         )
         initial_video, initial_audio = torch.randn(rows, VIDEO_ROW_WIDTH), torch.randn(arows, AUDIO_ROW_WIDTH)
-        pipe._build_denoise_inputs = lambda **kw: {
-            "branch": branch,
-            "video_rows": initial_video,
-            "audio_rows": initial_audio,
-            "cond_anchor": None,
-            "audio_anchor": None,
-            "sigmas_video": sigmas_video,
-            "sigmas_audio": sigmas_audio,
-        }
+        build_calls = []
+
+        def _fake_build(**kw):
+            build_calls.append(kw)
+            return {
+                "branch": branch,
+                "video_rows": initial_video,
+                "audio_rows": initial_audio,
+                "cond_anchor": None,
+                "audio_anchor": None,
+                "sampler": kw.get("sampler", "euler"),
+                "sigmas_video": sigmas_video,
+                "sigmas_audio": sigmas_audio,
+                "video_edit": None,
+                "audio_edit": None,
+            }
+
+        pipe._build_denoise_inputs = _fake_build
         pipe._transformer_for_task = lambda task: pipe.transformer
 
         class _Ctx:
@@ -266,13 +275,15 @@ class TestRolloutAdapter:
         pipe.progress_bar = lambda total: _Ctx()
         pipe._unpack_denoised_rows = lambda branch, v, a, **kw: (v, a)
         visited = []
+        precomputed_noise = (initial_video, initial_audio)
 
         def _fake_loop(**kw):
+            assert kw["sampler"] == "euler"
             video, audio = kw["initial_video_rows"].clone(), kw["initial_audio_rows"].clone()
             for step in range(len(kw["sigmas_video"]) - 1):
                 video, audio = video * 0.5, audio * 0.5
                 visited.append((video.clone(), audio.clone()))
-                kw["on_step"](step, video, audio)
+                kw["update_progress"](step, video, audio)
             return video, audio
 
         monkey = pytest.MonkeyPatch()
@@ -296,9 +307,15 @@ class TestRolloutAdapter:
                 visual_condition_shape=None,
                 audio_condition=None,
                 ref_audio_t=None,
+                request_context={"precomputed_initial_noise": precomputed_noise},
             )
+            with pytest.raises(NotImplementedError, match="Euler"):
+                pipe.diffuse(task="t2va", sampler="euler_ancestral")
         finally:
             monkey.undo()
+        assert "request_context" not in build_calls[0]
+        assert build_calls[0]["precomputed_initial_noise"] is precomputed_noise
+        assert build_calls[0]["precomputed_visual_condition_noise"] is None
         torch.testing.assert_close(video_latent, visited[-1][0])
         trajectory = pipe._art_trajectory
         assert set(trajectory) == set(ART_TRAJECTORY_KEYS)

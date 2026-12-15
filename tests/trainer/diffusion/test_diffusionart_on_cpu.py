@@ -857,7 +857,7 @@ def test_validate_trainer_config_warns_on_a_single_update_per_rollout(caplog):
         ("actor_rollout_ref.rollout.algo.sde_window_size=2", "sde_window_size must be null"),
         ("actor_rollout_ref.actor.use_kl_loss=true", "use_kl_loss must be False"),
         ("actor_rollout_ref.actor.enable_timestep_staging=true", "enable_timestep_staging must be False"),
-        ("algorithm.train_timestep_count=3", "only used by the dgpo and awm losses"),
+        ("algorithm.train_timestep_count=3", "only used by the dgpo, awm and crd losses"),
         ("actor_rollout_ref.model.algorithm=dgpo", "model.algorithm must be diffusion_art"),
         ("algorithm.old_policy_decay_schedule=linear_to_0_5", "old_policy_decay_schedule must be copy"),
         ("algorithm.old_policy_decay=0.5", "old_policy_decay must be null or 0.0"),

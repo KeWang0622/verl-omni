@@ -42,7 +42,7 @@ class MiniMaxH3DiffusionARTPipeline(MiniMaxH3DiffusionNFTPipeline):
     The sampler is the official ``minimax_h3_denoise_loop`` (deterministic Euler on the video and
     audio sigma grids, exactly what the DiffusionNFT rollout runs), so the two recipes share the
     rollout distribution; this class only records the state before every transition through the
-    loop's ``on_step`` hook. States are published in the DiffusionART token layout
+    loop's ``update_progress`` hook. States are published in the DiffusionART token layout
     (:mod:`.common`): ``all_latents`` ``(1, T + 1, 3 * video_rows + audio_rows, 32)`` whose last entry
     is the clean endpoint, ``all_timesteps`` ``(1, T)`` = video sigma x 1000 (the diffusers timestep
     convention the ART engine divides by ``num_train_timesteps``), ``all_segment_timesteps``
@@ -69,7 +69,17 @@ class MiniMaxH3DiffusionARTPipeline(MiniMaxH3DiffusionNFTPipeline):
         if kwargs.get("base_schedule") is not None:
             raise NotImplementedError("MiniMax H3 DiffusionART does not support distilled sigma schedules.")
 
-        inputs = self._build_denoise_inputs(**kwargs)
+        # ``diffuse`` and ``_build_denoise_inputs`` take the same keywords except ``request_context``, the pipeline's
+        # prepared-request channel; like the official ``diffuse``, hand its precomputed noise to the builder.
+        build_kwargs = dict(kwargs)
+        request_context = build_kwargs.pop("request_context", None)
+        for key in ("precomputed_initial_noise", "precomputed_visual_condition_noise"):
+            build_kwargs[key] = None if request_context is None else request_context.pop(key, None)
+        inputs = self._build_denoise_inputs(**build_kwargs)
+        if inputs["sampler"] != "euler":
+            raise NotImplementedError(
+                f"MiniMax H3 DiffusionART needs the deterministic Euler sampler, got sampler={inputs['sampler']!r}."
+            )
         branch = inputs["branch"]
         if int((~branch.update_mask).sum()) or int((~branch.audio_update_mask).sum()):
             raise RuntimeError("MiniMax H3 DiffusionART t2va layout unexpectedly contains condition rows.")
@@ -92,6 +102,7 @@ class MiniMaxH3DiffusionARTPipeline(MiniMaxH3DiffusionNFTPipeline):
                     progress.update()
 
                 video_rows, audio_rows = minimax_h3_denoise_loop(
+                    sampler=inputs["sampler"],
                     model=transformer,
                     positive=branch,
                     initial_video_rows=inputs["video_rows"],
@@ -103,14 +114,16 @@ class MiniMaxH3DiffusionARTPipeline(MiniMaxH3DiffusionNFTPipeline):
                     device=self.device,
                     imgvid_cond_noise_aug_for_inference=MINIMAX_H3_IMGVID_COND_TIMESTEP,
                     audio_cond_noise_aug_for_inference=MINIMAX_H3_AUDIO_REF_COND_TIMESTEP,
-                    on_step=_record,
+                    video_edit=inputs["video_edit"],
+                    audio_edit=inputs["audio_edit"],
+                    update_progress=_record,
                 )
         if len(states) != num_transitions + 1:
             raise RuntimeError(
                 f"MiniMax H3 DiffusionART recorded {len(states)} states for {num_transitions} transitions."
             )
         if not torch.equal(states[-1], rows_to_art_rows(video_rows.float(), audio_rows.float())):
-            raise RuntimeError("MiniMax H3 DiffusionART: on_step no longer reports the post-step rows.")
+            raise RuntimeError("MiniMax H3 DiffusionART: update_progress no longer reports the post-step rows.")
         latent_t, latent_h, latent_w, audio_t = (
             int(kwargs[k]) for k in ("latent_t", "latent_h", "latent_w", "audio_t")
         )

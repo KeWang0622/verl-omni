@@ -164,7 +164,6 @@ python3 -m verl_omni.trainer.main_diffusion \
     actor_rollout_ref.rollout.n=$ROLLOUT_N \
     actor_rollout_ref.rollout.seed=42 \
     actor_rollout_ref.rollout.agent.num_workers=$((NUM_GPUS / ROLLOUT_GROUP_SIZE)) \
-    actor_rollout_ref.rollout.agent.default_agent_loop=minimax_h3_diffusion_single_turn_agent \
     actor_rollout_ref.rollout.load_format=safetensors \
     actor_rollout_ref.rollout.layered_summon=True \
     actor_rollout_ref.rollout.calculate_log_probs=False \
@@ -200,11 +199,15 @@ python3 -m verl_omni.trainer.main_diffusion \
     '+reward.reward_functions.clap.weight=1.0' \
     '+reward.reward_functions.clap.device=cuda:0' \
     '+reward.reward_functions.clap.model_name_or_path=laion/larger_clap_general' \
-    "+reward.reward_functions.imagebind.path=$repo_root/verl_omni/utils/reward_score/imagebind.py" \
-    '+reward.reward_functions.imagebind.name=compute_score' \
+    '+reward.models.imagebind.backend=native' \
+    '+reward.models.imagebind.model_path=.checkpoints/imagebind_huge.pth' \
+    '+reward.models.imagebind.offload=false' \
+    '+reward.models.imagebind.placement.devices=[1]' \
+    '+reward.models.imagebind.executor.model=verl_omni.utils.reward_score.imagebind:ImageBindModel' \
+    '+reward.reward_functions.imagebind.path=pkg://verl_omni.utils.reward_score.imagebind' \
+    '+reward.reward_functions.imagebind.name=compute_score_native' \
     '+reward.reward_functions.imagebind.weight=1.0' \
-    '+reward.reward_functions.imagebind.device=cuda:1' \
-    '+reward.reward_functions.imagebind.model_name_or_path=.checkpoints/imagebind_huge.pth' \
+    '+reward.reward_functions.imagebind.model=imagebind' \
     '+reward.reward_functions.imagebind.mode=audio_video' \
     reward.aggregation=weighted_sum \
     trainer.logger='["console","tensorboard","wandb"]' \

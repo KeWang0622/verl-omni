@@ -149,7 +149,8 @@ sample, so micro batches do not have to hold whole rollout groups.
   from vanzll/DiffusionART @ `8652c8a`; math matches to fp32 round-off; the
   reference's `src/visual_rl/algorithms/` code is unchanged through `b51e6ec`).
 - GPU: both GPU smoke entries (tiny Qwen-Image, tiny MiniMax-H3) passed on 8×B200
-  on 2026-10-15 and have not been re-run since main was merged in on 2026-11-01.
+  on 2026-10-15 and again on 2026-11-04; they have not been re-run since main was
+  merged in on 2026-12-15 (new vLLM-Omni pin, named reward models).
   The LTX-2.3 and MiniMax-H3 comparison runs are reported in [#744](https://github.com/verl-project/verl-omni/pull/744); they
   predate the per-prompt update split and the zero-signal restoration and neutral
   STG default of the video recipes. No convergence claim is made for any recipe

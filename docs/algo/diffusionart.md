@@ -339,9 +339,11 @@ CPU math tests plus golden equivalence to the authors' code
 (`tests/trainer/diffusion/test_diffusionart_*_on_cpu.py`; fixture generated from
 vanzll/DiffusionART @ `8652c8a`, whose `src/visual_rl/algorithms/` code is
 unchanged through `b51e6ec`, 2026-10-30). Both GPU smoke entries (tiny Qwen-Image,
-4 steps; tiny MiniMax-H3, 1 step) passed on 8×B200 on 2026-10-15; they have not
-been re-run since main was merged in on 2026-11-01, and the tiny MiniMax-H3 smoke
-has since changed to two updates per rollout. The LTX-2.3 and MiniMax-H3
+4 steps; tiny MiniMax-H3, 1 step) passed on 8×B200 on 2026-10-15 and again on
+2026-11-04; they have not been re-run since main was merged in on 2026-12-15. That
+merge moved the vLLM-Omni pin: the MiniMax-H3 rollout now records states through the
+denoise loop's `update_progress` hook (formerly `on_step`), and the recipes use the
+named reward models. The LTX-2.3 and MiniMax-H3
 comparison runs are reported in [#744](https://github.com/verl-project/verl-omni/pull/744); they predate the per-prompt update
 split, zero-signal restoration, Flash and the neutral STG default of the LTX-2.3
 rollout. No convergence claim is made here.
