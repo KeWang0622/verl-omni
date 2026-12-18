@@ -17,7 +17,8 @@ schedule and no KL term.
 > **Status:** CPU math tests + golden equivalence to the authors' code, and a GPU
 > smoke entry for Qwen-Image. The LTX-2.3 recipe is covered by CPU tests and two
 > short GPU runs of the path (at most two steps); the MiniMax-H3 recipe is covered
-> by CPU tests only and has not been run on a GPU. See
+> by CPU tests only and has not been run on a GPU, and its GPU smoke entry is
+> registered and has not run yet. See
 > [Validation status](#validation-status).
 
 An [LTX-2.3](#ltx-23-text-to-audio-video) and a
@@ -249,8 +250,11 @@ implementation and do not validate this recipe.
   which composes and validates the launcher's exact arguments; and the
   per-modality flow-time cases of
   `tests/trainer/diffusion/test_diffusionart_on_cpu.py`). The recipe has not
-  been run on a GPU, with a real or a tiny checkpoint, and no GPU smoke entry is
-  registered. The DiffusionNFT launcher this recipe derives from runs on the
+  been run on a GPU, with a real or a tiny checkpoint. A GPU smoke entry is
+  registered and has not run yet: `tests/special_e2e/run_diffusionart_minimax_h3.sh`
+  runs this launcher on the tiny-random checkpoint (validation, then two steps),
+  with one checkpoint-free reward per modality in place of the five rewards.
+  The DiffusionNFT launcher this recipe derives from runs on the
   legacy trainer (`trainer.use_v1=false`), so the rollout adapter it builds on
   is first used with the V1 trainer here. MiniMax-H3 runs made in
   October 2026 used an earlier implementation (one scalar reward for both
