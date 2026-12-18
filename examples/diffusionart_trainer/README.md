@@ -16,9 +16,9 @@ schedule and no KL term.
 
 > **Status:** CPU math tests + golden equivalence to the authors' code, and a GPU
 > smoke entry for Qwen-Image. The LTX-2.3 recipe is covered by CPU tests and two
-> short GPU runs of the path (at most two steps); the MiniMax-H3 recipe is covered
-> by CPU tests only and has not been run on a GPU, and its GPU smoke entry is
-> registered and has not run yet. See
+> short GPU runs of the path (at most two steps); the MiniMax-H3 recipe by CPU
+> tests, a GPU smoke entry on the tiny-random checkpoint and two short GPU runs
+> with the real checkpoint (at most two steps). See
 > [Validation status](#validation-status).
 
 An [LTX-2.3](#ltx-23-text-to-audio-video) and a
@@ -167,6 +167,10 @@ MODEL_PATH=/path/to/MiniMax-H3 REWARD_ROOT=/path/to/omninft-rewards \
   bash examples/diffusionart_trainer/minimax_h3/run_minimax_h3_t2va_lora.sh
 ```
 
+A checkpoint whose VAE ships its own modeling code (an `auto_map` entry in the
+`FL2VA/video_vae` config) is refused by the rollout engine unless the
+launch adds `+actor_rollout_ref.rollout.engine_kwargs.vllm_omni.trust_remote_code=True`.
+
 The launcher takes the same environment overrides as the DiffusionNFT one
 (`DATA_DIR`, `OUTPUT_DIR`, `NUM_GPUS`, `ROLLOUT_TP`, `ROLLOUT_N`, `ACTOR_SP`, ...)
 and the reward ones of the LTX-2.3 launcher (`REWARD_ROOT`,
@@ -197,7 +201,16 @@ Memory: a training rollout keeps its 11 states of about 1.2 MiB each
 of one step, where DiffusionNFT keeps one state per sample. These sizes are
 computed from the latent shape, not measured in a run. The five reward models
 share the 8 GPUs with the rollout and the trainer (`offload=true`, devices as
-in the LTX-2.3 launcher); that placement has not been run with MiniMax-H3.
+in the LTX-2.3 launcher). Measured on 8×H200 with the shipped batch sizes:
+about 62 GB per GPU during the actor update and a 76 GB peak during the
+rollout.
+
+The learning rate `3e-4` is the DiffusionNFT recipe's and has not been tuned
+for DiffusionART. In the short runs listed under
+[Validation status](#validation-status) the trust-region mask already held
+back 11-15 % of the video items and 33-36 % of the audio items in the first
+steps (1-6 % for LTX-2.3 at lr `3e-5`); lower it if `actor/*/mask_frac` stays
+high.
 
 ### Why not CLAP and ImageBind
 
@@ -249,11 +262,16 @@ implementation and do not validate this recipe.
   on a toy transformer; `tests/pipelines/test_minimax_h3_diffusion_art_recipe_on_cpu.py`,
   which composes and validates the launcher's exact arguments; and the
   per-modality flow-time cases of
-  `tests/trainer/diffusion/test_diffusionart_on_cpu.py`). The recipe has not
-  been run on a GPU, with a real or a tiny checkpoint. A GPU smoke entry is
-  registered and has not run yet: `tests/special_e2e/run_diffusionart_minimax_h3.sh`
-  runs this launcher on the tiny-random checkpoint (validation, then two steps),
-  with one checkpoint-free reward per modality in place of the five rewards.
+  `tests/trainer/diffusion/test_diffusionart_on_cpu.py`). The GPU smoke entry
+  `tests/special_e2e/run_diffusionart_minimax_h3.sh` runs this launcher on the
+  tiny-random checkpoint (validation, then two steps), with one checkpoint-free
+  reward per modality in place of the five rewards; it passed on 4 and on 8
+  H200 GPUs on 2026-12-18. The two stub rewards return the same number, so it
+  would not notice a swapped route. With the real checkpoint the recipe ran on
+  one 8×H200 node on 2026-12-18: two training steps at 8 prompts × 8 samples,
+  and validation before training plus one training step as shipped (512 clips:
+  2717 s for the step, about 62 GB per GPU during the actor update, 76 GB peak
+  during the rollout). That shows the path works, not that rewards improve.
   The DiffusionNFT launcher this recipe derives from runs on the
   legacy trainer (`trainer.use_v1=false`), so the rollout adapter it builds on
   is first used with the V1 trainer here. MiniMax-H3 runs made in
